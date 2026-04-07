@@ -45,8 +45,8 @@ use crate::chain::chaininterface::{
 use crate::chain::chainmonitor::MonitorEventSource;
 use crate::chain::channelmonitor::{
 	htlc_monitor_event_id, ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep,
-	MonitorEvent, WithChannelMonitor, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER, HTLC_FAIL_BACK_BUFFER,
-	LATENCY_GRACE_PERIOD_BLOCKS, MAX_BLOCKS_FOR_CONF,
+	MonitorEvent, OutboundHTLCResolution, WithChannelMonitor, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER,
+	HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS, MAX_BLOCKS_FOR_CONF,
 };
 use crate::chain::transaction::{OutPoint, TransactionData};
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Watch};
@@ -1087,10 +1087,22 @@ impl Hash for HTLCSource {
 	}
 }
 impl HTLCSource {
-	#[cfg(any(test, all(ldk_test_vectors, feature = "grind_signatures")))]
+	#[cfg(any(test, feature = "_test_utils", all(ldk_test_vectors, feature = "grind_signatures")))]
 	pub fn dummy() -> Self {
+		use crate::routing::router::RouteHop;
+		// `HTLCSource`'s deserialization rejects `Path`s with no hops, so include one to allow
+		// dummy sources to survive serialization round trips.
+		let hop = RouteHop {
+			pubkey: PublicKey::from_slice(&[2; 33]).unwrap(),
+			node_features: NodeFeatures::empty(),
+			short_channel_id: 0,
+			channel_features: ChannelFeatures::empty(),
+			fee_msat: 0,
+			cltv_expiry_delta: 0,
+			maybe_announced_channel: true,
+		};
 		HTLCSource::OutboundRoute {
-			path: Path { hops: Vec::new(), blinded_tail: None },
+			path: Path { hops: vec![hop], blinded_tail: None },
 			session_priv: SecretKey::from_slice(&[1; 32]).unwrap(),
 			first_hop_htlc_msat: 0,
 			payment_id: PaymentId([2; 32]),
@@ -14736,108 +14748,109 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							Some(channel_id),
 							Some(htlc_update.payment_hash),
 						);
-						if let Some(preimage) = htlc_update.payment_preimage {
-							let is_channel_closed = htlc_update.update_originated_in_monitor
-								// This check is racy, but that's ok because the worst that can happen if the
-								// channel closes later on is that we've queued the wrong EventCompletionAction
-								// below, which could leave the payment dangling until the next restart.
-								|| self.channel_is_closed(&channel_id, &counterparty_node_id);
-							let htlc_id = SentHTLCId::from_source(&htlc_update.source);
+						match htlc_update.resolution {
+							OutboundHTLCResolution::Claimed { preimage } => {
+								let is_channel_closed = htlc_update.update_originated_in_monitor
+									// This check is racy, but that's ok because the worst that can happen if the
+									// channel closes later on is that we've queued the wrong EventCompletionAction
+									// below, which could leave the payment dangling until the next restart.
+									|| self.channel_is_closed(&channel_id, &counterparty_node_id);
+								let htlc_id = SentHTLCId::from_source(&htlc_update.source);
 
-							if let HTLCSource::OutboundRoute { payment_id, .. } =
-								&htlc_update.source
-							{
-								// If this is a redundant claim of an outbound payment and an Event is already
-								// queued, refresh the Event's completion action in case it needs updating due to
-								// e.g. a channel closure or an upgrade/downgrade.
-								let mut pending_events = self.pending_events.lock().unwrap();
-								let pending_event_opt = pending_events.iter_mut().find(
-									|(event, _)| matches!(event, Event::PaymentSent { payment_id: Some(id), .. } if id == payment_id),
-								);
-								if let Some((_, action_opt)) = pending_event_opt {
-									let mut should_update_action = true;
+								if let HTLCSource::OutboundRoute { payment_id, .. } =
+									&htlc_update.source
+								{
+									// If this is a redundant claim of an outbound payment and an Event is already
+									// queued, refresh the Event's completion action in case it needs updating due to
+									// e.g. a channel closure or an upgrade/downgrade.
+									let mut pending_events = self.pending_events.lock().unwrap();
+									let pending_event_opt = pending_events.iter_mut().find(
+										|(event, _)| matches!(event, Event::PaymentSent { payment_id: Some(id), .. } if id == payment_id),
+									);
+									if let Some((_, action_opt)) = pending_event_opt {
+										let mut should_update_action = true;
 
-									// Avoid updating the completion action if it already corresponds to a different
-									// monitor event or HTLC.
-									if let Some(action) = action_opt {
-										if action
-											.monitor_event_source()
-											.is_some_and(|src| src != monitor_event_source)
-										{
-											should_update_action = false;
+										// Avoid updating the completion action if it already corresponds to a different
+										// monitor event or HTLC.
+										if let Some(action) = action_opt {
+											if action
+												.monitor_event_source()
+												.is_some_and(|src| src != monitor_event_source)
+											{
+												should_update_action = false;
+											}
+											if action.channel_id() != channel_id
+												|| action.htlc_id().is_some_and(|id| id != htlc_id)
+											{
+												should_update_action = false;
+											}
 										}
-										if action.channel_id() != channel_id
-											|| action.htlc_id().is_some_and(|id| id != htlc_id)
-										{
-											should_update_action = false;
-										}
-									}
 
-									if should_update_action {
-										*action_opt =
-											Some(EventCompletionAction::for_outbound_claim(
-												htlc_id,
-												channel_id,
-												funding_outpoint,
-												counterparty_node_id,
-												is_channel_closed,
-												htlc_update.update_originated_in_monitor,
-											));
+										if should_update_action {
+											*action_opt =
+												Some(EventCompletionAction::for_outbound_claim(
+													htlc_id,
+													channel_id,
+													funding_outpoint,
+													counterparty_node_id,
+													is_channel_closed,
+													htlc_update.update_originated_in_monitor,
+												));
+										}
 									}
 								}
-							}
+								if is_channel_closed {
+									log_trace!(
+										logger,
+										"Claiming HTLC with preimage {} from our monitor",
+										preimage
+									);
+									// Claim the funds from the previous hop, if there is one. Because this is in response to a
+									// chain event, no attribution data is available.
+									self.claim_funds_internal(
+										htlc_update.source,
+										preimage,
+										htlc_update.htlc_value_satoshis * 1000,
+										None,
+										htlc_update.update_originated_in_monitor,
+										counterparty_node_id,
+										funding_outpoint,
+										channel_id,
+										None,
+										None,
+										None,
+										true,
+									);
+								}
 
-							if is_channel_closed {
-								log_trace!(
-									logger,
-									"Claiming HTLC with preimage {} from our monitor",
-									preimage
-								);
-								// Claim the funds from the previous hop, if there is one. Because this is in response to a
-								// chain event, no attribution data is available.
-								self.claim_funds_internal(
-									htlc_update.source,
-									preimage,
-									htlc_update.htlc_value_satoshis * 1000,
-									None,
-									htlc_update.update_originated_in_monitor,
+								if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
+									action.as_ref().and_then(|action| action.monitor_event_source())
+										== Some(monitor_event_source)
+								}) {
+									self.chain_monitor.ack_monitor_event(monitor_event_source);
+								}
+							},
+							OutboundHTLCResolution::Failed { ref reason } => {
+								log_trace!(logger, "Failing HTLC from our monitor");
+								let failure_type = htlc_update
+									.source
+									.failure_type(counterparty_node_id, channel_id);
+								let completion_update = Some(PaymentCompleteUpdate {
 									counterparty_node_id,
-									funding_outpoint,
+									channel_funding_outpoint: funding_outpoint,
 									channel_id,
-									None,
-									None,
-									None,
-									true,
+									htlc_id: SentHTLCId::from_source(&htlc_update.source),
+									monitor_event_source: None,
+								});
+								self.fail_htlc_backwards_internal(
+									&htlc_update.source,
+									&htlc_update.payment_hash,
+									reason,
+									failure_type,
+									completion_update,
 								);
-							}
-
-							if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
-								action.as_ref().and_then(|action| action.monitor_event_source())
-									== Some(monitor_event_source)
-							}) {
 								self.chain_monitor.ack_monitor_event(monitor_event_source);
-							}
-						} else {
-							log_trace!(logger, "Failing HTLC from our monitor");
-							let failure_reason = LocalHTLCFailureReason::OnChainTimeout;
-							let failure_type =
-								htlc_update.source.failure_type(counterparty_node_id, channel_id);
-							let reason = HTLCFailReason::from_failure_code(failure_reason);
-							let completion_update = Some(PaymentCompleteUpdate {
-								counterparty_node_id,
-								channel_funding_outpoint: funding_outpoint,
-								channel_id,
-								htlc_id: SentHTLCId::from_source(&htlc_update.source),
-								monitor_event_source: None,
-							});
-							self.fail_htlc_backwards_internal(
-								&htlc_update.source,
-								&htlc_update.payment_hash,
-								&reason,
-								failure_type,
-								completion_update,
-							);
-							self.chain_monitor.ack_monitor_event(monitor_event_source);
+							},
 						}
 					},
 					MonitorEvent::HolderForceClosed(_)

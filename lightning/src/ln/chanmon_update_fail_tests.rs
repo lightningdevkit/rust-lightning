@@ -15,7 +15,8 @@
 use crate::chain::chaininterface::LowerBoundedFeeEstimator;
 use crate::chain::chainmonitor::ChainMonitor;
 use crate::chain::channelmonitor::{
-	ChannelMonitor, MonitorEvent, ANTI_REORG_DELAY, LATENCY_GRACE_PERIOD_BLOCKS,
+	ChannelMonitor, MonitorEvent, OutboundHTLCResolution, ANTI_REORG_DELAY,
+	LATENCY_GRACE_PERIOD_BLOCKS,
 };
 use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
@@ -6712,7 +6713,8 @@ fn do_test_stale_manager_with_since_sent_htlc(stale_manager_htlc_state: StaleMan
 		assert!(monitor.get_all_current_outbound_htlcs().is_empty());
 		assert!(monitor.list_unacked_monitor_events().iter().any(|(_, event)| {
 			matches!(event, MonitorEvent::HTLCEvent(update)
-				if update.payment_hash == payment_hash_2 && update.payment_preimage == Some(preimage_2))
+				if update.payment_hash == payment_hash_2
+					&& update.resolution == OutboundHTLCResolution::Claimed { preimage: preimage_2 })
 		}));
 	}
 

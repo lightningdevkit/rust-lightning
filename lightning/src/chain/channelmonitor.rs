@@ -57,6 +57,7 @@ use crate::ln::channel_keys::{
 use crate::ln::channelmanager::{HTLCSource, PaymentClaimDetails, SentHTLCId};
 use crate::ln::funding::FundingContribution;
 use crate::ln::msgs::DecodeError;
+use crate::ln::onion_utils::{HTLCFailReason, LocalHTLCFailureReason};
 use crate::ln::types::ChannelId;
 use crate::sign::{
 	ecdsa::EcdsaChannelSigner, ChannelDerivationParameters, DelayedPaymentOutputDescriptor,
@@ -193,11 +194,8 @@ pub(super) fn monitor_event_id(event: &MonitorEvent) -> u128 {
 	match event {
 		MonitorEvent::HTLCEvent(upd) => {
 			let htlc_id = SentHTLCId::from_source(&upd.source);
-			return htlc_monitor_event_id(
-				htlc_id,
-				upd.payment_preimage.is_some(),
-				upd.update_originated_in_monitor,
-			);
+			let is_claim = matches!(upd.resolution, OutboundHTLCResolution::Claimed { .. });
+			return htlc_monitor_event_id(htlc_id, is_claim, upd.update_originated_in_monitor);
 		},
 		MonitorEvent::HolderForceClosed(outpoint)
 		| MonitorEvent::HolderForceClosedWithInfo { outpoint, .. } => {
@@ -301,13 +299,46 @@ impl_writeable_tlv_based_enum_upgradable_legacy!(MonitorEvent,
 	// 6 was `UpdateFailed` until LDK 0.0.117
 );
 
+/// The resolution of an outbound HTLC — either claimed with a preimage or failed back. Used in
+/// [`MonitorEvent::HTLCEvent`]s to provide resolution data to the `ChannelManager`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum OutboundHTLCResolution {
+	Claimed {
+		preimage: PaymentPreimage,
+	},
+	/// The failure resolution may come from on-chain in the [`ChannelMonitor`] or off-chain from the
+	/// `ChannelManager`, such as from an outbound edge to provide the manager with a resolution for
+	/// the inbound edge.
+	Failed {
+		reason: HTLCFailReason,
+	},
+}
+
+impl OutboundHTLCResolution {
+	/// Returns an on-chain timeout failure resolution.
+	pub fn on_chain_timeout() -> Self {
+		OutboundHTLCResolution::Failed {
+			reason: HTLCFailReason::from_failure_code(LocalHTLCFailureReason::OnChainTimeout),
+		}
+	}
+}
+
+impl_writeable_tlv_based_enum_upgradable!(OutboundHTLCResolution,
+	(1, Claimed) => {
+		(1, preimage, required),
+	},
+	(3, Failed) => {
+		(1, reason, required),
+	},
+);
+
 /// Simple structure sent back by `chain::Watch` when an outbound HTLC is durably resolved. If the
 /// HTLC was a forward, use this to update the corresponding HTLC in the backward channel. Failing
 /// to pass the preimage claim backward will lead to loss of funds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HTLCUpdate {
 	pub(crate) payment_hash: PaymentHash,
-	pub(crate) payment_preimage: Option<PaymentPreimage>,
+	pub(crate) resolution: OutboundHTLCResolution,
 	pub(crate) source: HTLCSource,
 	/// The value of the HTLC in satoshis.
 	///
@@ -327,11 +358,16 @@ pub struct HTLCUpdate {
 
 impl Writeable for HTLCUpdate {
 	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		let payment_preimage = match &self.resolution {
+			OutboundHTLCResolution::Claimed { preimage } => Some(*preimage),
+			OutboundHTLCResolution::Failed { .. } => None,
+		};
 		write_tlv_fields!(writer, {
 			(0, self.payment_hash, required),
 			(1, self.htlc_value_satoshis, required),
 			(2, self.source, required),
-			(4, self.payment_preimage, option),
+			(4, payment_preimage, option),
+			(9, self.resolution, required),
 			(11, self.update_originated_in_monitor, (default_value, true)), // Added in 0.4
 		});
 		Ok(())
@@ -344,12 +380,14 @@ impl Readable for HTLCUpdate {
 		let mut htlc_value_satoshis = None;
 		let mut source = RequiredWrapper(None);
 		let mut payment_preimage = None;
+		let mut resolution = None;
 		let mut update_originated_in_monitor = true;
 		read_tlv_fields!(reader, {
 			(0, payment_hash, required),
 			(1, htlc_value_satoshis, option),
 			(2, source, required),
 			(4, payment_preimage, option),
+			(9, resolution, upgradable_option),
 			(11, update_originated_in_monitor, (default_value, true)), // Added in 0.4
 		});
 		let source = source.0.unwrap();
@@ -362,13 +400,36 @@ impl Readable for HTLCUpdate {
 			};
 			htlc_value_msat.unwrap_or(0) / 1000
 		});
+		// Legacy updates encode a claim with a preimage and a timeout without one.
+		let resolution = resolution.unwrap_or_else(|| match payment_preimage {
+			Some(preimage) => OutboundHTLCResolution::Claimed { preimage },
+			None => OutboundHTLCResolution::on_chain_timeout(),
+		});
 		Ok(Self {
 			payment_hash: payment_hash.0.unwrap(),
-			payment_preimage,
+			resolution,
 			source,
 			htlc_value_satoshis,
 			update_originated_in_monitor,
 		})
+	}
+}
+
+#[cfg(any(test, feature = "_test_utils"))]
+impl HTLCUpdate {
+	/// Builds an `HTLCUpdate` with a valid dummy source. Useful for serialization tests.
+	pub fn dummy(preimage: Option<PaymentPreimage>) -> Self {
+		let resolution = match preimage {
+			Some(preimage) => OutboundHTLCResolution::Claimed { preimage },
+			None => OutboundHTLCResolution::on_chain_timeout(),
+		};
+		HTLCUpdate {
+			payment_hash: PaymentHash([1; 32]),
+			resolution,
+			source: HTLCSource::dummy(),
+			htlc_value_satoshis: 1_000,
+			update_originated_in_monitor: true,
+		}
 	}
 }
 
@@ -2325,9 +2386,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	/// Returns only non-HTLC-failure monitor events, retaining HTLC failures until monitor
 	/// updates have been durably persisted.
 	pub(super) fn release_pending_non_htlc_fail_events(&self) -> Vec<(u128, MonitorEvent)> {
-		self.inner.lock().unwrap().release_pending_monitor_events_filtered(
-			|ev| !matches!(ev, MonitorEvent::HTLCEvent(upd) if upd.payment_preimage.is_none()),
-		)
+		self.inner.lock().unwrap().release_pending_monitor_events_filtered(|ev| {
+			!matches!(
+				ev,
+				MonitorEvent::HTLCEvent(HTLCUpdate {
+					resolution: OutboundHTLCResolution::Failed { .. },
+					..
+				})
+			)
+		})
 	}
 
 	/// Removes a [`MonitorEvent`] by its event ID, acknowledging that it has been processed.
@@ -3407,7 +3474,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		us.pending_monitor_events.iter().chain(us.provided_monitor_events.iter()).find_map(
 			|(id, ev)| match ev {
 				MonitorEvent::HTLCEvent(upd)
-					if upd.payment_preimage.is_some()
+					if matches!(upd.resolution, OutboundHTLCResolution::Claimed { .. })
 						&& htlc_id == SentHTLCId::from_source(&upd.source) =>
 				{
 					Some(*id)
@@ -4043,7 +4110,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			if let Some((htlc, source)) = htlc_opt {
 				let event = MonitorEvent::HTLCEvent(HTLCUpdate {
 					payment_hash: htlc.payment_hash,
-					payment_preimage: Some(*claimed_preimage),
+					resolution: OutboundHTLCResolution::Claimed { preimage: *claimed_preimage },
 					source: *source.clone(),
 					htlc_value_satoshis: htlc.amount_msat / 1000,
 					update_originated_in_monitor: false,
@@ -4842,7 +4909,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				&mut self.pending_monitor_events,
 				MonitorEvent::HTLCEvent(HTLCUpdate {
 					source: source.clone(),
-					payment_preimage: None,
+					resolution: OutboundHTLCResolution::on_chain_timeout(),
 					payment_hash: *payment_hash,
 					htlc_value_satoshis,
 					// Even though the HTLC was originally failed off-chain, mark it as on-chain failed
@@ -4955,7 +5022,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					&mut self.pending_monitor_events,
 					MonitorEvent::HTLCEvent(HTLCUpdate {
 						payment_hash,
-						payment_preimage: None,
+						resolution: OutboundHTLCResolution::on_chain_timeout(),
 						source: source.clone(),
 						htlc_value_satoshis,
 						update_originated_in_monitor: true,
@@ -6338,7 +6405,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						&payment_hash, entry.txid);
 					self.push_monitor_event(MonitorEvent::HTLCEvent(HTLCUpdate {
 						payment_hash,
-						payment_preimage: None,
+						resolution: OutboundHTLCResolution::on_chain_timeout(),
 						source,
 						htlc_value_satoshis,
 						update_originated_in_monitor: true,
@@ -6449,7 +6516,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						expires soon at {}", log_bytes!(htlc.payment_hash.0), inbound_htlc_expiry);
 					push_monitor_event(&mut self.pending_monitor_events, MonitorEvent::HTLCEvent(HTLCUpdate {
 						source: source.clone(),
-						payment_preimage: None,
+						resolution: OutboundHTLCResolution::on_chain_timeout(),
 						payment_hash: htlc.payment_hash,
 						htlc_value_satoshis: htlc.amount_msat / 1000,
 						update_originated_in_monitor: true,
@@ -6949,14 +7016,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					// has now revealed the preimage instead, so drop the failure in favor of claiming
 					// upstream.
 					let not_htlc_fail = |(_, update): &(u128, MonitorEvent)| match update {
-						MonitorEvent::HTLCEvent(upd) => upd.source != source || upd.payment_preimage.is_some(),
+						MonitorEvent::HTLCEvent(upd) => upd.source != source || matches!(upd.resolution, OutboundHTLCResolution::Claimed { .. }),
 						_ => true,
 					};
 					self.pending_monitor_events.retain(not_htlc_fail);
 					self.provided_monitor_events.retain(not_htlc_fail);
 					let update = HTLCUpdate {
 						source,
-						payment_preimage: Some(payment_preimage),
+						resolution: OutboundHTLCResolution::Claimed { preimage: payment_preimage },
 						payment_hash,
 						htlc_value_satoshis: amount_msat / 1000,
 						update_originated_in_monitor: true,
@@ -7705,7 +7772,7 @@ mod tests {
 	use crate::events::{ClosureReason, Event};
 
 	use super::ChannelMonitorUpdateStep;
-	use crate::chain::channelmonitor::{ChannelMonitor, WithChannelMonitor};
+	use crate::chain::channelmonitor::{ChannelMonitor, HTLCUpdate, WithChannelMonitor};
 	use crate::chain::package::{
 		weight_offered_htlc, weight_received_htlc, weight_revoked_offered_htlc,
 		weight_revoked_received_htlc, WEIGHT_REVOKED_OUTPUT,
@@ -7719,13 +7786,14 @@ mod tests {
 	};
 	use crate::ln::channelmanager::{HTLCSource, PaymentId};
 	use crate::ln::functional_test_utils::*;
+	use crate::ln::msgs::DecodeError;
 	use crate::ln::outbound_payment::RecipientOnionFields;
 	use crate::ln::types::ChannelId;
 	use crate::sync::Arc;
 	use crate::types::features::ChannelTypeFeatures;
 	use crate::types::payment::{PaymentHash, PaymentPreimage};
 	use crate::util::logger::Logger;
-	use crate::util::ser::{ReadableArgs, Writeable};
+	use crate::util::ser::{Readable, ReadableArgs, VecWriter, Writeable};
 	use crate::util::test_utils::{TestBroadcaster, TestFeeEstimator, TestLogger};
 	use crate::{check_spends, get_local_commitment_txn, get_monitor, get_route_and_payment_hash};
 
@@ -7733,6 +7801,29 @@ mod tests {
 	use crate::prelude::*;
 
 	use std::str::FromStr;
+
+	#[test]
+	fn htlc_update_unknown_resolution_variant() -> Result<(), io::Error> {
+		let preimage = PaymentPreimage([2; 32]);
+		let mut update = HTLCUpdate::dummy(Some(preimage));
+		update.update_originated_in_monitor = false;
+		for (variant_id, expected) in
+			[(5u8, Ok(update.clone())), (6, Err(DecodeError::UnknownRequiredFeature))]
+		{
+			let mut writer = VecWriter(Vec::new());
+			let resolution = [variant_id, 2, 1, 0]; // Variant with an empty TLV 1.
+			write_tlv_fields!(&mut writer, {
+				(0, update.payment_hash, required),
+				(1, update.htlc_value_satoshis, required),
+				(2, update.source, required),
+				(4, preimage, required),
+				(9, resolution, required),
+				(11, update.update_originated_in_monitor, required),
+			});
+			assert_eq!(HTLCUpdate::read(&mut &writer.0[..]), expected);
+		}
+		Ok(())
+	}
 
 	#[rustfmt::skip]
 	fn do_test_funding_spend_refuses_updates(use_local_txn: bool) {
