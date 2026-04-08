@@ -3790,8 +3790,13 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		// Prune HTLCs from the previous counterparty commitment tx so we don't generate failure/fulfill
-		// events for now-revoked/fulfilled HTLCs.
-		let mut removed_fulfilled_htlcs = false;
+		// events for now-revoked/fulfilled HTLCs. For HTLCs that were failed back by the
+		// counterparty, generate a persistent failure event.
+		let mut processed_removed_htlcs = false;
+		let counterparty_fulfilled_htlcs = &mut self.counterparty_fulfilled_htlcs;
+		let counterparty_failed_htlcs = &mut self.counterparty_failed_htlcs;
+		let pending_monitor_events = &mut self.pending_monitor_events;
+		let provided_monitor_events = &self.provided_monitor_events;
 		let prune_htlc_sources = |funding: &mut FundingScope| {
 			if let Some(txid) = funding.prev_counterparty_commitment_txid.take() {
 				if funding.current_counterparty_commitment_txid.unwrap() != txid {
@@ -3799,10 +3804,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						.counterparty_claimable_outpoints
 						.get(&funding.current_counterparty_commitment_txid.unwrap())
 						.unwrap();
-					// We only need to remove fulfilled HTLCs once for the first `FundingScope` we
-					// come across since all `FundingScope`s share the same set of HTLC sources.
-					if !removed_fulfilled_htlcs {
-						for (_, ref source_opt) in
+					// All funding scopes share the same HTLC sources, so consume cached
+					// fulfillments and failures once.
+					if !processed_removed_htlcs {
+						for (ref htlc, ref source_opt) in
 							funding.counterparty_claimable_outpoints.get(&txid).unwrap()
 						{
 							if let Some(source) = source_opt {
@@ -3810,12 +3815,35 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 									.iter()
 									.any(|(_, cur_source_opt)| cur_source_opt == source_opt)
 								{
-									self.counterparty_fulfilled_htlcs
-										.remove(&SentHTLCId::from_source(source));
+									let htlc_id = SentHTLCId::from_source(source);
+									let was_fulfilled =
+										counterparty_fulfilled_htlcs.remove(&htlc_id).is_some();
+									let failure = counterparty_failed_htlcs.remove(&htlc_id);
+									// Report the off-chain failure via a monitor event. Failures
+									// without a reason (HTLCs failed prior to upgrading) are not
+									// reported.
+									if let (false, Some(reason)) = (was_fulfilled, failure) {
+										let event = MonitorEvent::HTLCEvent(HTLCUpdate {
+											payment_hash: htlc.payment_hash,
+											resolution: OutboundHTLCResolution::Failed { reason },
+											source: *source.clone(),
+											htlc_value_satoshis: htlc.amount_msat / 1000,
+											update_originated_in_monitor: false,
+										});
+										let event_id = monitor_event_id(&event);
+										// A replayed update must not queue the same event twice.
+										let already_queued = pending_monitor_events
+											.iter()
+											.chain(provided_monitor_events.iter())
+											.any(|(id, _)| *id == event_id);
+										if !already_queued {
+											pending_monitor_events.push((event_id, event));
+										}
+									}
 								}
 							}
 						}
-						removed_fulfilled_htlcs = true;
+						processed_removed_htlcs = true;
 					}
 					for &mut (_, ref mut source_opt) in
 						funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap()
@@ -4926,10 +4954,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			// unrevoked ones.
 			debug_assert!(!holder_commitment_htlcs!(self, CURRENT_WITH_SOURCES)
 				.any(|(_, s)| s == Some(source)));
+			// LDK 0.3 and earlier need a force-close failure event even when an off-chain
+			// failure for the same HTLC is already queued.
 			let duplicate_event =
 				self.pending_monitor_events.iter().chain(self.provided_monitor_events.iter()).any(
 					|(_, event)| match event {
-						MonitorEvent::HTLCEvent(upd) => upd.source == *source,
+						MonitorEvent::HTLCEvent(upd) => {
+							upd.source == *source && upd.update_originated_in_monitor
+						},
 						_ => false,
 					},
 				);

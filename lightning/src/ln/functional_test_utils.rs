@@ -3719,6 +3719,10 @@ pub fn expect_payment_failed_conditions<'a, 'b, 'c, 'd, 'e>(
 	if conditions.from_mon_update {
 		check_added_monitors(node, 1);
 	}
+	// Releasing the payment failure event(s) should have acked the failed HTLC's
+	// `MonitorEvent`, if any was present.
+	let mon_ev_count = count_unacked_htlc_monitor_events(node, &expected_payment_hash);
+	assert_eq!(0, mon_ev_count, "expected no HTLC monitor events after the payment failure events");
 	expect_payment_failed_conditions_event(
 		events,
 		expected_payment_hash,
@@ -4765,12 +4769,28 @@ pub fn pass_failed_payment_back<'a, 'b, 'c>(
 			assert!(origin_node.node.get_and_clear_pending_msg_events().is_empty());
 			let commitment = &next_msgs.as_ref().unwrap().1;
 			do_commitment_signed_dance(origin_node, prev_node, commitment, false, false);
+
+			// Now that the failure has been committed to the origin's monitor, an unacked `MonitorEvent`
+			// should be present for the failed HTLC and remain so until the user processes the resulting
+			// `PaymentFailed` event, ensuring the event will be regenerated on restart.
+			let mon_ev_count = count_unacked_htlc_monitor_events(origin_node, &our_payment_hash);
+			assert_eq!(
+				1, mon_ev_count,
+				"expected an HTLC monitor event prior to the payment failure events"
+			);
+
 			let events = origin_node.node.get_and_clear_pending_events();
 			if i == expected_paths.len() - 1 {
 				assert_eq!(events.len(), 2);
 			} else {
 				assert_eq!(events.len(), 1);
 			}
+			// Releasing the failure event should have acked the failed HTLC's `MonitorEvent`.
+			let mon_ev_count = count_unacked_htlc_monitor_events(origin_node, &our_payment_hash);
+			assert_eq!(
+				0, mon_ev_count,
+				"expected no HTLC monitor events after the payment failure events"
+			);
 
 			let expected_payment_id = match events[0] {
 				Event::PaymentPathFailed {
