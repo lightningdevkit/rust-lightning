@@ -9987,10 +9987,6 @@ where
 					)));
 				}
 
-				if !session.has_received_commitment_signed() {
-					self.context.expecting_peer_commitment_signed = true;
-				}
-
 				// - if it has not received `tx_signatures` for that funding transaction:
 				//   - if the `commitment_signed` bit is set in `retransmit_flags`:
 				if !session.has_received_tx_signatures()
