@@ -46,7 +46,7 @@ use crate::routing::router::{
 	ScorerAccountingForInFlightHtlcs,
 };
 use crate::routing::scoring::{ChannelUsage, ScoreLookUp, ScoreUpdate};
-use crate::routing::utxo::{UtxoLookup, UtxoLookupError, UtxoResult};
+use crate::routing::utxo::{UtxoCompletionNotifier, UtxoLookup, UtxoLookupError, UtxoResult};
 use crate::sign::{self, ReceiveAuthKey};
 use crate::sign::{ChannelSigner, PeerStorageKey};
 use crate::sync::RwLock;
@@ -62,7 +62,6 @@ use crate::util::native_async::MaybeSend;
 use crate::util::persist::{KVStore, KVStoreSync, MonitorName};
 use crate::util::ser::{Readable, ReadableArgs, Writeable, Writer};
 use crate::util::test_channel_signer::{EnforcementState, TestChannelSigner};
-use crate::util::wakers::Notifier;
 use crate::util::wallet_utils::{ConfirmedUtxo, Utxo, WalletSourceSync};
 
 use bitcoin::amount::Amount;
@@ -2283,7 +2282,9 @@ impl TestChainSource {
 }
 
 impl UtxoLookup for TestChainSource {
-	fn get_utxo(&self, chain_hash: &ChainHash, _scid: u64, _notifier: Arc<Notifier>) -> UtxoResult {
+	fn get_utxo(
+		&self, chain_hash: &ChainHash, _scid: u64, _notifier: UtxoCompletionNotifier,
+	) -> UtxoResult {
 		self.get_utxo_call_count.fetch_add(1, Ordering::Relaxed);
 		if self.chain_hash != *chain_hash {
 			return UtxoResult::Sync(Err(UtxoLookupError::UnknownChain));
