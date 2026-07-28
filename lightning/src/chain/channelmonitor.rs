@@ -3761,7 +3761,6 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// Inserts a revocation secret into this channel monitor. Prunes old preimages if neither
 	/// needed by holder commitment transactions HTCLs nor by counterparty ones. Unless we haven't already seen
 	/// counterparty commitment transaction's secret, they are de facto pruned (we can use revocation key).
-	#[rustfmt::skip]
 	fn provide_secret(&mut self, idx: u64, secret: [u8; 32]) -> Result<(), &'static str> {
 		if let Err(()) = self.commitment_secrets.provide_secret(idx, secret) {
 			return Err("Previous secret did not match new one");
@@ -3773,31 +3772,44 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		let prune_htlc_sources = |funding: &mut FundingScope| {
 			if let Some(txid) = funding.prev_counterparty_commitment_txid.take() {
 				if funding.current_counterparty_commitment_txid.unwrap() != txid {
-					let cur_claimables = funding.counterparty_claimable_outpoints.get(
-						&funding.current_counterparty_commitment_txid.unwrap()).unwrap();
+					let cur_claimables = funding
+						.counterparty_claimable_outpoints
+						.get(&funding.current_counterparty_commitment_txid.unwrap())
+						.unwrap();
 					// We only need to remove fulfilled HTLCs once for the first `FundingScope` we
 					// come across since all `FundingScope`s share the same set of HTLC sources.
 					if !removed_fulfilled_htlcs {
-						for (_, ref source_opt) in funding.counterparty_claimable_outpoints.get(&txid).unwrap() {
+						for (_, ref source_opt) in
+							funding.counterparty_claimable_outpoints.get(&txid).unwrap()
+						{
 							if let Some(source) = source_opt {
-								if !cur_claimables.iter()
+								if !cur_claimables
+									.iter()
 									.any(|(_, cur_source_opt)| cur_source_opt == source_opt)
 								{
-									self.counterparty_fulfilled_htlcs.remove(&SentHTLCId::from_source(source));
+									self.counterparty_fulfilled_htlcs
+										.remove(&SentHTLCId::from_source(source));
 								}
 							}
 						}
 						removed_fulfilled_htlcs = true;
 					}
-					for &mut (_, ref mut source_opt) in funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap() {
+					for &mut (_, ref mut source_opt) in
+						funding.counterparty_claimable_outpoints.get_mut(&txid).unwrap()
+					{
 						*source_opt = None;
 					}
 				} else {
-					assert!(cfg!(fuzzing), "Commitment txids are unique outside of fuzzing, where hashes can collide");
+					assert!(
+						cfg!(fuzzing),
+						"Commitment txids are unique outside of fuzzing, where hashes can collide"
+					);
 				}
 			}
 		};
-		core::iter::once(&mut self.funding).chain(&mut self.pending_funding).for_each(prune_htlc_sources);
+		core::iter::once(&mut self.funding)
+			.chain(&mut self.pending_funding)
+			.for_each(prune_htlc_sources);
 
 		if !self.payment_preimages.is_empty() {
 			let min_idx = self.get_min_seen_secret();
@@ -3806,22 +3818,24 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			self.payment_preimages.retain(|&k, _| {
 				for htlc in holder_commitment_htlcs!(self, CURRENT) {
 					if k == htlc.payment_hash {
-						return true
+						return true;
 					}
 				}
 				if let Some(htlcs) = holder_commitment_htlcs!(self, PREV) {
 					for htlc in htlcs {
 						if k == htlc.payment_hash {
-							return true
+							return true;
 						}
 					}
 				}
 				let contains = if let Some(cn) = counterparty_hash_commitment_number.get(&k) {
 					if *cn < min_idx {
-						return true
+						return true;
 					}
 					true
-				} else { false };
+				} else {
+					false
+				};
 				if contains {
 					counterparty_hash_commitment_number.remove(&k);
 				}
