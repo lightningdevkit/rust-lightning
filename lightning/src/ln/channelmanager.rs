@@ -1817,6 +1817,12 @@ pub(crate) enum EventCompletionAction {
 	/// fully-resolved in the [`ChannelMonitor`], which we do via this action.
 	/// Note that this action will be dropped on downgrade to LDK prior to 0.2!
 	ReleasePaymentCompleteChannelMonitorUpdate(PaymentCompleteUpdate),
+
+	/// Acknowledges the [`MonitorEvent`] which reported the HTLC resolution behind the event this
+	/// action is attached to, once that event has been handled.
+	///
+	/// Added in LDK 0.4. Not persisted to disk as that would break serialization for LDK 0.3-.
+	AckMonitorEvent { event_src: MonitorEventSource },
 }
 impl_ser_tlv_based_enum!(EventCompletionAction,
 	(0, ReleaseRAAChannelMonitorUpdate) => {
@@ -1829,6 +1835,10 @@ impl_ser_tlv_based_enum!(EventCompletionAction,
 			ChannelId::v1_from_funding_outpoint(channel_funding_outpoint.unwrap())
 		})),
 		(5, monitor_event_source, option),
+	},
+	// Never written, but the macro requires every variant to be listed.
+	(2, AckMonitorEvent) => {
+		(1, event_src, required),
 	}
 	{1, ReleasePaymentCompleteChannelMonitorUpdate} => (),
 );
@@ -1838,6 +1848,7 @@ impl EventCompletionAction {
 		match self {
 			Self::ReleaseRAAChannelMonitorUpdate { channel_id, .. } => *channel_id,
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => update.channel_id,
+			Self::AckMonitorEvent { event_src } => event_src.channel_id,
 		}
 	}
 
@@ -1845,6 +1856,7 @@ impl EventCompletionAction {
 		match self {
 			Self::ReleaseRAAChannelMonitorUpdate { .. } => None,
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => Some(update.htlc_id),
+			Self::AckMonitorEvent { .. } => None,
 		}
 	}
 
@@ -1854,6 +1866,7 @@ impl EventCompletionAction {
 				*monitor_event_source
 			},
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => update.monitor_event_source,
+			Self::AckMonitorEvent { event_src } => Some(*event_src),
 		}
 	}
 
@@ -16744,6 +16757,9 @@ impl<
 						}
 					}
 				},
+				EventCompletionAction::AckMonitorEvent { event_src: _ } => {
+					// event_src was acked at the top of the loop
+				},
 			}
 		}
 	}
@@ -19585,7 +19601,9 @@ impl<
 		// LDK versions prior to 0.0.115 don't support post-event actions, thus if there's no
 		// actions at all, skip writing the required TLV. Otherwise, pre-0.0.115 versions will
 		// refuse to read the new ChannelManager.
-		let events_not_backwards_compatible = events.iter().any(|(_, action)| action.is_some());
+		let events_not_backwards_compatible = events
+			.iter()
+			.any(|(_, action)| action.as_ref().is_some_and(|action| !matches!(action, EventCompletionAction::AckMonitorEvent { .. })));
 		if events_not_backwards_compatible {
 			// If we're gonna write a even TLV that will overwrite our events anyway we might as
 			// well save the space and not write any events here.
@@ -19705,7 +19723,10 @@ impl PendingEventsWriter<'_> {
 		(self.events_to_persist().count() as u64).write(w)?;
 		for (event, action) in self.events_to_persist() {
 			event.write(w)?;
-			action.write(w)?;
+			action
+				.as_ref()
+				.filter(|action| !matches!(action, EventCompletionAction::AckMonitorEvent { .. }))
+				.write(w)?;
 		}
 		Ok(())
 	}
