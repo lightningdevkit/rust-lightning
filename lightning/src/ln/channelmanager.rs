@@ -14759,57 +14759,54 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							Some(channel_id),
 							Some(htlc_update.payment_hash),
 						);
-						match htlc_update.resolution {
-							OutboundHTLCResolution::Claimed { preimage } => {
-								let is_channel_closed = htlc_update.update_originated_in_monitor
-									// This check is racy, but that's ok because the worst that can happen if the
-									// channel closes later on is that we've queued the wrong EventCompletionAction
-									// below, which could leave the payment dangling until the next restart.
-									|| self.channel_is_closed(&channel_id, &counterparty_node_id);
-								let htlc_id = SentHTLCId::from_source(&htlc_update.source);
+						let is_channel_closed = htlc_update.update_originated_in_monitor
+							// This check is racy, but that's ok because the worst that can happen if the
+							// channel closes later on is that we've queued the wrong EventCompletionAction
+							// below, which could leave the payment dangling until the next restart.
+							|| self.channel_is_closed(&channel_id, &counterparty_node_id);
+						let htlc_id = SentHTLCId::from_source(&htlc_update.source);
 
-								if let HTLCSource::OutboundRoute { payment_id, .. } =
-									&htlc_update.source
-								{
-									// If this is a redundant claim of an outbound payment and an Event is already
-									// queued, refresh the Event's completion action in case it needs updating due to
-									// e.g. a channel closure or an upgrade/downgrade.
-									let mut pending_events = self.pending_events.lock().unwrap();
-									let pending_event_opt = pending_events.iter_mut().find(
-										|(event, _)| matches!(event, Event::PaymentSent { payment_id: Some(id), .. } if id == payment_id),
-									);
-									if let Some((_, action_opt)) = pending_event_opt {
-										let mut should_update_action = true;
+						if let HTLCSource::OutboundRoute { payment_id, .. } = &htlc_update.source {
+							// If this is a redundant claim of an outbound payment and an Event is already
+							// queued, refresh the Event's completion action in case it needs updating due to
+							// e.g. a channel closure or an upgrade/downgrade.
+							let mut pending_events = self.pending_events.lock().unwrap();
+							let pending_event_opt = pending_events.iter_mut().find(
+								|(event, _)| matches!(event, Event::PaymentSent { payment_id: Some(id), .. } if id == payment_id),
+							);
+							if let Some((_, action_opt)) = pending_event_opt {
+								let mut should_update_action = true;
 
-										// Avoid updating the completion action if it already corresponds to a different
-										// monitor event or HTLC.
-										if let Some(action) = action_opt {
-											if action
-												.monitor_event_source()
-												.is_some_and(|src| src != monitor_event_source)
-											{
-												should_update_action = false;
-											}
-											if action.channel_id() != channel_id
-												|| action.htlc_id().is_some_and(|id| id != htlc_id)
-											{
-												should_update_action = false;
-											}
-										}
-
-										if should_update_action {
-											*action_opt =
-												Some(EventCompletionAction::for_outbound_claim(
-													htlc_id,
-													channel_id,
-													funding_outpoint,
-													counterparty_node_id,
-													is_channel_closed,
-													htlc_update.update_originated_in_monitor,
-												));
-										}
+								// Avoid updating the completion action if it already corresponds to a different
+								// monitor event or HTLC.
+								if let Some(action) = action_opt {
+									if action
+										.monitor_event_source()
+										.is_some_and(|src| src != monitor_event_source)
+									{
+										should_update_action = false;
+									}
+									if action.channel_id() != channel_id
+										|| action.htlc_id().is_some_and(|id| id != htlc_id)
+									{
+										should_update_action = false;
 									}
 								}
+
+								if should_update_action {
+									*action_opt = Some(EventCompletionAction::for_outbound_claim(
+										htlc_id,
+										channel_id,
+										funding_outpoint,
+										counterparty_node_id,
+										is_channel_closed,
+										htlc_update.update_originated_in_monitor,
+									));
+								}
+							}
+						}
+						match htlc_update.resolution {
+							OutboundHTLCResolution::Claimed { preimage } => {
 								if is_channel_closed {
 									log_trace!(
 										logger,
@@ -14833,13 +14830,6 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 										true,
 									);
 								}
-
-								if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
-									action.as_ref().and_then(|action| action.monitor_event_source())
-										== Some(monitor_event_source)
-								}) {
-									self.chain_monitor.ack_monitor_event(monitor_event_source);
-								}
 							},
 							OutboundHTLCResolution::Failed { ref reason } => {
 								log_trace!(logger, "Failing HTLC from our monitor");
@@ -14862,8 +14852,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 										completion_update,
 									)),
 								);
-								self.chain_monitor.ack_monitor_event(monitor_event_source);
 							},
+						}
+
+						if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
+							action.as_ref().and_then(|action| action.monitor_event_source())
+								== Some(monitor_event_source)
+						}) {
+							self.chain_monitor.ack_monitor_event(monitor_event_source);
 						}
 					},
 					MonitorEvent::HolderForceClosed(_)
