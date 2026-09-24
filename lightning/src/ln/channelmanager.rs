@@ -1870,28 +1870,32 @@ impl EventCompletionAction {
 		}
 	}
 
-	/// The action to attach to the [`Event`] resulting from a claim of an outbound HTLC.
-	fn for_outbound_claim(
+	/// The action to attach to the [`Event::PaymentSent`] or [`Event::PaymentFailed`] resulting from
+	/// an outbound HTLC resolution.
+	fn for_outbound_resolution(
 		htlc_id: SentHTLCId, channel_id: ChannelId, channel_funding_outpoint: OutPoint,
-		counterparty_node_id: PublicKey, channel_is_closed: bool, from_onchain: bool,
+		counterparty_node_id: PublicKey, claimed: bool, channel_is_closed: bool,
+		from_onchain: bool,
 	) -> Self {
-		let event_id = htlc_monitor_event_id(htlc_id, true, from_onchain);
-		let monitor_event_source = Some(MonitorEventSource { event_id, channel_id });
+		let event_id = htlc_monitor_event_id(htlc_id, claimed, from_onchain);
+		let monitor_event_source = MonitorEventSource { event_id, channel_id };
 		if channel_is_closed {
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(PaymentCompleteUpdate {
 				counterparty_node_id,
 				channel_funding_outpoint,
 				channel_id,
 				htlc_id,
-				monitor_event_source,
+				monitor_event_source: Some(monitor_event_source),
 			})
-		} else {
+		} else if claimed {
 			Self::ReleaseRAAChannelMonitorUpdate {
 				counterparty_node_id,
 				channel_funding_outpoint: Some(channel_funding_outpoint),
 				channel_id,
-				monitor_event_source,
+				monitor_event_source: Some(monitor_event_source),
 			}
+		} else {
+			Self::AckMonitorEvent { event_src: monitor_event_source }
 		}
 	}
 }
@@ -11024,14 +11028,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let channel_is_closed = from_onchain || {
 					self.channel_is_closed(&next_channel_id, &next_channel_counterparty_node_id)
 				};
-				let mut ev_completion_action = Some(EventCompletionAction::for_outbound_claim(
-					htlc_id,
-					next_channel_id,
-					next_channel_outpoint,
-					next_channel_counterparty_node_id,
-					channel_is_closed,
-					from_onchain,
-				));
+				let mut ev_completion_action =
+					Some(EventCompletionAction::for_outbound_resolution(
+						htlc_id,
+						next_channel_id,
+						next_channel_outpoint,
+						next_channel_counterparty_node_id,
+						true,
+						channel_is_closed,
+						from_onchain,
+					));
 				let logger = WithContext::for_payment(
 					&self.logger,
 					path.hops.first().map(|hop| hop.pubkey),
@@ -14794,14 +14800,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 								}
 
 								if should_update_action {
-									*action_opt = Some(EventCompletionAction::for_outbound_claim(
-										htlc_id,
-										channel_id,
-										funding_outpoint,
-										counterparty_node_id,
-										is_channel_closed,
-										htlc_update.update_originated_in_monitor,
-									));
+									*action_opt =
+										Some(EventCompletionAction::for_outbound_resolution(
+											htlc_id,
+											channel_id,
+											funding_outpoint,
+											counterparty_node_id,
+											true,
+											is_channel_closed,
+											htlc_update.update_originated_in_monitor,
+										));
 								}
 							}
 						}
