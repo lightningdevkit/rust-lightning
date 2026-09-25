@@ -14770,9 +14770,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							// channel closes later on is that we've queued the wrong EventCompletionAction
 							// below, which could leave the payment dangling until the next restart.
 							|| self.channel_is_closed(&channel_id, &counterparty_node_id);
+
 						let htlc_id = SentHTLCId::from_source(&htlc_update.source);
 
 						if let HTLCSource::OutboundRoute { payment_id, .. } = &htlc_update.source {
+							let is_claim = matches!(
+								htlc_update.resolution,
+								OutboundHTLCResolution::Claimed { .. }
+							);
 							// If this is a redundant claim of an outbound payment and an Event is already
 							// queued, refresh the Event's completion action in case it needs updating due to
 							// e.g. a channel closure or an upgrade/downgrade.
@@ -14806,13 +14811,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 											channel_id,
 											funding_outpoint,
 											counterparty_node_id,
-											true,
+											is_claim,
 											is_channel_closed,
 											htlc_update.update_originated_in_monitor,
 										));
 								}
 							}
 						}
+
 						match htlc_update.resolution {
 							OutboundHTLCResolution::Claimed { preimage } => {
 								if is_channel_closed {
