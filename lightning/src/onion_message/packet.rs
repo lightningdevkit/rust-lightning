@@ -341,6 +341,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 			Some(ChaChaDualPolyReadAdapter { readable: ControlTlvs::Forward(tlvs), used_aad }) => {
 				if used_aad
 					|| message_type.is_some()
+					|| reply_path.is_some()
 					|| has_unknown_control_tlv
 					|| forwarded_message.is_some()
 				{
