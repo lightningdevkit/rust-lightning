@@ -290,6 +290,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 		let mut read_adapter: Option<ChaChaDualPolyReadAdapter<ControlTlvs>> = None;
 		let rho = onion_utils::gen_rho_from_shared_secret(&encrypted_tlvs_ss.secret_bytes());
 		let mut message_type: Option<u64> = None;
+		let mut has_unknown_control_tlv = false;
 		let mut forwarded_message: Option<()> = None;
 		let mut message = None;
 		decode_tlv_stream_with_custom_tlv_decode!(&mut rd, {
@@ -297,7 +298,13 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 			(4, read_adapter, (option: LengthReadableArgs, (rho, receive_tlvs_key.0))),
 			(5, forwarded_message, option),
 		}, |msg_type, msg_reader| {
-			if msg_type < 64 { return Ok(false) }
+			if msg_type < 64 {
+				// Whether unknown fields are allowed depends on whether the layer is final,
+				// which is only known once the control TLVs are decrypted, so record it here
+				// and let the non-final branches reject.
+				has_unknown_control_tlv = true;
+				return Ok(false)
+			}
 			// Don't allow reading more than one data TLV from an onion message.
 			if message_type.is_some() { return Err(DecodeError::InvalidValue) }
 
@@ -332,13 +339,17 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 		match read_adapter {
 			None => return Err(DecodeError::InvalidValue),
 			Some(ChaChaDualPolyReadAdapter { readable: ControlTlvs::Forward(tlvs), used_aad }) => {
-				if used_aad || message_type.is_some() || forwarded_message.is_some() {
+				if used_aad
+					|| message_type.is_some()
+					|| has_unknown_control_tlv
+					|| forwarded_message.is_some()
+				{
 					return Err(DecodeError::InvalidValue);
 				}
 				Ok(Payload::Forward(ForwardControlTlvs::Unblinded(tlvs)))
 			},
 			Some(ChaChaDualPolyReadAdapter { readable: ControlTlvs::Dummy, used_aad }) => {
-				if forwarded_message.is_some() {
+				if message_type.is_some() || has_unknown_control_tlv || forwarded_message.is_some() {
 					return Err(DecodeError::InvalidValue);
 				}
 				Ok(Payload::Dummy { control_tlvs_authenticated: used_aad })
