@@ -846,6 +846,8 @@ pub(super) struct SendAlongPathArgs<'a> {
 pub(super) struct OutboundPayments {
 	pub(super) pending_outbound_payments: Mutex<HashMap<PaymentId, PendingOutboundPayment>>,
 	awaiting_invoice: AtomicBool,
+	/// Held while finding a route for and sending a retry, so that concurrent retries can't each
+	/// route for the same shortfall and together overpay or exceed the fee budget.
 	retry_lock: Mutex<()>,
 }
 
@@ -1123,6 +1125,7 @@ impl OutboundPayments {
 			payment_hash, result
 		);
 		if let Err(e) = result {
+			let _single_thread = self.retry_lock.lock().unwrap();
 			self.handle_pay_route_err(
 				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
 				&inflight_htlcs, entropy_source, node_signer, best_block_height,  pending_events,
@@ -1528,6 +1531,7 @@ impl OutboundPayments {
 		log_info!(logger, "Sending payment with id {} and hash {} returned {:?}",
 			payment_id, payment_hash, res);
 		if let Err(e) = res {
+			let _single_thread = self.retry_lock.lock().unwrap();
 			self.handle_pay_route_err(
 				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
 				&inflight_htlcs, entropy_source, node_signer, best_block_height, pending_events,
@@ -1539,7 +1543,7 @@ impl OutboundPayments {
 
 	#[rustfmt::skip]
 	fn find_route_and_send_payment<R: Deref, NS: Deref, ES: Deref, IH, SP, L: Deref>(
-		&self, payment_hash: PaymentHash, payment_id: PaymentId, route_params: RouteParameters,
+		&self, payment_hash: PaymentHash, payment_id: PaymentId, mut route_params: RouteParameters,
 		router: &R, first_hops: Vec<ChannelDetails>, inflight_htlcs: &IH, entropy_source: &ES,
 		node_signer: &NS, best_block_height: u32,
 		pending_events: &Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>,
@@ -1558,6 +1562,16 @@ impl OutboundPayments {
 				log_error!(logger, "Payment params expired on retry, abandoning payment {}", &payment_id);
 				self.abandon_payment(payment_id, PaymentFailureReason::PaymentExpired, pending_events);
 				return
+			}
+		}
+
+		// The parameters may predate fees spent by another retry, so don't exceed what's left.
+		if let Some(PendingOutboundPayment::Retryable {
+			payment_hash: hash, remaining_max_total_routing_fee_msat: Some(remaining), ..
+		}) = self.pending_outbound_payments.lock().unwrap().get(&payment_id) {
+			if *hash == payment_hash {
+				route_params.max_total_routing_fee_msat = Some(route_params
+					.max_total_routing_fee_msat.map_or(*remaining, |max| max.min(*remaining)));
 			}
 		}
 
@@ -2892,6 +2906,19 @@ mod tests {
 	use crate::util::logger::WithContext;
 	use crate::util::test_utils;
 
+	#[cfg(feature = "std")]
+	use super::SendAlongPathArgs;
+	#[cfg(feature = "std")]
+	use crate::blinded_path::IntroductionNode;
+	#[cfg(feature = "std")]
+	use crate::routing::router::{BlindedTail, Payee, Router};
+	#[cfg(feature = "std")]
+	use crate::types::payment::PaymentSecret;
+	#[cfg(feature = "std")]
+	use core::sync::atomic::{AtomicUsize, Ordering};
+	#[cfg(feature = "std")]
+	use std::sync::mpsc;
+
 	use alloc::collections::VecDeque;
 
 	#[test]
@@ -3565,5 +3592,339 @@ mod tests {
 			payment_id,
 			reason: Some(PaymentFailureReason::UserAbandoned),
 		}, None));
+	}
+
+	#[cfg(feature = "std")]
+	struct ClosureRouter<F: Fn(&RouteParameters) -> Vec<Path>>(F);
+
+	#[cfg(feature = "std")]
+	impl<F: Fn(&RouteParameters) -> Vec<Path>> Router for ClosureRouter<F> {
+		fn find_route(
+			&self, _payer: &PublicKey, route_params: &RouteParameters,
+			_first_hops: Option<&[&crate::ln::channel_state::ChannelDetails]>,
+			_inflight_htlcs: InFlightHtlcs,
+		) -> Result<Route, &'static str> {
+			Ok(Route { paths: (self.0)(route_params), route_params: Some(route_params.clone()) })
+		}
+
+		fn create_blinded_payment_paths<
+			T: bitcoin::secp256k1::Signing + bitcoin::secp256k1::Verification,
+		>(
+			&self, _recipient: PublicKey,
+			_first_hops: Vec<crate::ln::channel_state::ChannelDetails>,
+			_tlvs: crate::blinded_path::payment::ReceiveTlvs, _amount_msats: Option<u64>,
+			_secp_ctx: &Secp256k1<T>,
+		) -> Result<Vec<crate::blinded_path::payment::BlindedPaymentPath>, ()> {
+			unreachable!()
+		}
+	}
+
+	/// Builds a path delivering `amount_msat` to the payee in `route_params` through one
+	/// intermediate hop charging `fee_msat`.
+	#[cfg(feature = "std")]
+	fn path_via_hop(
+		route_params: &RouteParameters, scid: u64, amount_msat: u64, fee_msat: u64,
+	) -> Path {
+		let hop = |pubkey, short_channel_id, fee_msat| RouteHop {
+			pubkey,
+			node_features: NodeFeatures::empty(),
+			short_channel_id,
+			channel_features: ChannelFeatures::empty(),
+			fee_msat,
+			cltv_expiry_delta: 0,
+			maybe_announced_channel: true,
+		};
+		let first_hop = hop(test_utils::pubkey(43), scid, fee_msat);
+		match &route_params.payment_params.payee {
+			Payee::Clear { node_id, .. } => Path {
+				hops: vec![first_hop, hop(*node_id, scid + 1, amount_msat)],
+				blinded_tail: None,
+			},
+			Payee::Blinded { route_hints, .. } => {
+				let blinded_path = &route_hints[0];
+				let introduction_node_id = match blinded_path.introduction_node() {
+					IntroductionNode::NodeId(node_id) => *node_id,
+					_ => unreachable!(),
+				};
+				Path {
+					hops: vec![first_hop, hop(introduction_node_id, scid + 1, 0)],
+					blinded_tail: Some(BlindedTail {
+						trampoline_hops: vec![],
+						hops: blinded_path.blinded_hops().to_vec(),
+						blinding_point: blinded_path.blinding_point(),
+						excess_final_cltv_expiry_delta: 0,
+						final_value_msat: amount_msat,
+					}),
+				}
+			},
+		}
+	}
+
+	#[cfg(feature = "std")]
+	const RETRY_TEST_PAYMENT_ID: PaymentId = PaymentId([2; 32]);
+
+	/// Sends an 11 msat payment with the given fee budget from another thread while this thread
+	/// runs `before_retry_loop` followed by the background retry loop. The payment is either for a
+	/// BOLT 12 invoice or sent directly to a node.
+	#[cfg(feature = "std")]
+	fn send_payment_alongside_retry_loop<R, SP>(
+		bolt12: bool, max_total_routing_fee_msat: u64, router: &R, send_payment_along_path: &SP,
+		before_retry_loop: impl FnOnce(&OutboundPayments),
+	) -> OutboundPayments
+	where
+		R: Router + Sync,
+		SP: Fn(SendAlongPathArgs) -> Result<(), APIError> + Sync,
+	{
+		let logger = test_utils::TestLogger::new();
+		let logger_ref = &logger;
+		let payment_hash = PaymentHash([1; 32]);
+		let log = WithContext::from(&logger_ref, None, None, Some(payment_hash));
+		let outbound_payments = OutboundPayments::new(new_hash_map());
+		let keys_manager = test_utils::TestKeysInterface::new(&[3; 32], Network::Testnet);
+		let pending_events = Mutex::new(VecDeque::new());
+
+		let retry_strategy = Retry::Attempts(5);
+
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				if bolt12 {
+					let secp_ctx = Secp256k1::new();
+					let invoice = OfferBuilder::new(recipient_pubkey())
+						.amount_msats(11)
+						.build()
+						.unwrap()
+						.request_invoice(
+							&ExpandedKey::new([42; 32]),
+							Nonce([0; 16]),
+							&secp_ctx,
+							RETRY_TEST_PAYMENT_ID,
+						)
+						.unwrap()
+						.build_and_sign()
+						.unwrap()
+						.respond_with_no_std(payment_paths(), payment_hash, now())
+						.unwrap()
+						.build()
+						.unwrap()
+						.sign(recipient_sign)
+						.unwrap();
+					let route_params_config = RouteParametersConfig::default()
+						.with_max_total_routing_fee_msat(max_total_routing_fee_msat);
+					outbound_payments
+						.add_new_awaiting_invoice(
+							RETRY_TEST_PAYMENT_ID,
+							StaleExpiration::AbsoluteTimeout(Duration::from_secs(100)),
+							retry_strategy,
+							route_params_config,
+							None,
+						)
+						.unwrap();
+					outbound_payments
+						.send_payment_for_bolt12_invoice(
+							&invoice,
+							RETRY_TEST_PAYMENT_ID,
+							&router,
+							vec![],
+							Bolt12InvoiceFeatures::empty(),
+							|| InFlightHtlcs::new(),
+							&&keys_manager,
+							&&keys_manager,
+							&EmptyNodeIdLookUp {},
+							&secp_ctx,
+							0,
+							&pending_events,
+							send_payment_along_path,
+							&log,
+						)
+						.unwrap();
+				} else {
+					let mut route_params = RouteParameters::from_payment_params_and_value(
+						PaymentParameters::from_node_id(test_utils::pubkey(42), 0),
+						11,
+					);
+					route_params.max_total_routing_fee_msat = Some(max_total_routing_fee_msat);
+					let recipient_onion = RecipientOnionFields::secret_only(PaymentSecret([0; 32]));
+					outbound_payments
+						.send_payment(
+							payment_hash,
+							recipient_onion,
+							RETRY_TEST_PAYMENT_ID,
+							retry_strategy,
+							route_params,
+							&router,
+							vec![],
+							|| InFlightHtlcs::new(),
+							&&keys_manager,
+							&&keys_manager,
+							0,
+							&pending_events,
+							send_payment_along_path,
+							&log,
+						)
+						.unwrap();
+				}
+			});
+
+			before_retry_loop(&outbound_payments);
+			outbound_payments.check_retry_payments(
+				&router,
+				|| vec![],
+				|| InFlightHtlcs::new(),
+				&&keys_manager,
+				&&keys_manager,
+				0,
+				&pending_events,
+				send_payment_along_path,
+				&log,
+			);
+		});
+
+		outbound_payments
+	}
+
+	#[test]
+	#[cfg(feature = "std")]
+	fn immediate_and_background_retries_do_not_overpay() {
+		do_immediate_and_background_retries_do_not_overpay(false);
+		do_immediate_and_background_retries_do_not_overpay(true);
+	}
+
+	#[cfg(feature = "std")]
+	fn do_immediate_and_background_retries_do_not_overpay(bolt12: bool) {
+		// The payment is split into paths of 10 and 1 msat, the latter of which fails to send.
+		// While the immediate retry of that 1 msat is routing, the background retry loop runs and
+		// must not also send a retry for it.
+		let find_route_calls = AtomicUsize::new(0);
+		let (first_retry_routing, first_retry_routing_rx) = mpsc::sync_channel(1);
+		let (other_retry_routing, other_retry_routed) = mpsc::sync_channel(1);
+		let other_retry_routed = std::sync::Mutex::new(other_retry_routed);
+		let router = ClosureRouter(|route_params: &RouteParameters| {
+			let call = find_route_calls.fetch_add(1, Ordering::AcqRel);
+			if call == 1 {
+				// Give a concurrent retry the chance to route for the same shortfall.
+				first_retry_routing.send(()).unwrap();
+				let other_retry_routed = other_retry_routed.lock().unwrap();
+				let _ = other_retry_routed.recv_timeout(Duration::from_millis(100));
+			} else if call > 1 {
+				let _ = other_retry_routing.try_send(());
+			}
+			let scid = 10 * call as u64;
+			match route_params.final_value_msat {
+				11 => vec![
+					path_via_hop(route_params, scid, 10, 0),
+					path_via_hop(route_params, scid + 2, 1, 0),
+				],
+				amount_msat => vec![path_via_hop(route_params, scid, amount_msat, 0)],
+			}
+		});
+
+		let send_count = AtomicUsize::new(0);
+		let send_payment_along_path = |_: SendAlongPathArgs| {
+			if send_count.fetch_add(1, Ordering::AcqRel) == 1 {
+				Err(APIError::ChannelUnavailable { err: "test".to_owned() })
+			} else {
+				Ok(())
+			}
+		};
+
+		let outbound_payments = send_payment_alongside_retry_loop(
+			bolt12,
+			1_000,
+			&router,
+			&send_payment_along_path,
+			|_| {
+				first_retry_routing_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+			},
+		);
+
+		assert_eq!(send_count.load(Ordering::Acquire), 3);
+		let outbounds = outbound_payments.pending_outbound_payments.lock().unwrap();
+		match outbounds.get(&RETRY_TEST_PAYMENT_ID) {
+			Some(PendingOutboundPayment::Retryable { pending_amt_msat: 11, .. }) => {},
+			_ => panic!("Unexpected payment state"),
+		}
+	}
+
+	#[test]
+	#[cfg(feature = "std")]
+	fn immediate_retry_fee_budget_not_stale() {
+		do_immediate_retry_fee_budget_not_stale(false);
+		do_immediate_retry_fee_budget_not_stale(true);
+	}
+
+	#[cfg(feature = "std")]
+	fn do_immediate_retry_fee_budget_not_stale(bolt12: bool) {
+		// With a 10 msat fee budget, the payment is split into 10 and 1 msat paths with a 1 msat
+		// fee each. The 1 msat path fails to send. Before the immediate retry runs, the 10 msat
+		// path fails back and the background loop retries it, spending 8 msat of the budget. The
+		// immediate retry must then not be given the budget as it was before that.
+		let find_route_calls = AtomicUsize::new(0);
+		let (resume_initial_send, resume_initial_send_rx) = mpsc::sync_channel(1);
+		let resume_initial_send_rx = std::sync::Mutex::new(resume_initial_send_rx);
+		let router = ClosureRouter(|route_params: &RouteParameters| {
+			let scid = 10 * find_route_calls.fetch_add(1, Ordering::AcqRel) as u64;
+			match route_params.final_value_msat {
+				11 => vec![
+					path_via_hop(route_params, scid, 10, 1),
+					path_via_hop(route_params, scid + 2, 1, 1),
+				],
+				// The background retry of the 10 msat path that failed back.
+				10 => {
+					let _ = resume_initial_send.try_send(());
+					vec![path_via_hop(route_params, scid, 10, 8)]
+				},
+				// The immediate retry of the 1 msat path uses whatever fee budget it was given.
+				amount_msat => {
+					let fee_msat = route_params.max_total_routing_fee_msat.unwrap();
+					vec![path_via_hop(route_params, scid, amount_msat, fee_msat)]
+				},
+			}
+		});
+
+		let (failing_send_reached, failing_send_reached_rx) = mpsc::sync_channel(1);
+		let send_count = AtomicUsize::new(0);
+		let sent_paths = std::sync::Mutex::new(Vec::new());
+		let send_payment_along_path = |args: SendAlongPathArgs| {
+			sent_paths.lock().unwrap().push((args.session_priv_bytes, args.path.clone()));
+			if send_count.fetch_add(1, Ordering::AcqRel) == 1 {
+				failing_send_reached.send(()).unwrap();
+				let rx = resume_initial_send_rx.lock().unwrap();
+				rx.recv_timeout(Duration::from_secs(10)).unwrap();
+				Err(APIError::ChannelUnavailable { err: "test".to_owned() })
+			} else {
+				Ok(())
+			}
+		};
+
+		let outbound_payments = send_payment_alongside_retry_loop(
+			bolt12,
+			10,
+			&router,
+			&send_payment_along_path,
+			|outbound_payments| {
+				failing_send_reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+				// The 10 msat path fails back.
+				let (session_priv, path) = sent_paths.lock().unwrap()[0].clone();
+				let mut outbounds = outbound_payments.pending_outbound_payments.lock().unwrap();
+				let payment = outbounds.get_mut(&RETRY_TEST_PAYMENT_ID).unwrap();
+				assert!(payment.remove(&session_priv, Some(&path)));
+			},
+		);
+
+		let outbounds = outbound_payments.pending_outbound_payments.lock().unwrap();
+		match outbounds.get(&RETRY_TEST_PAYMENT_ID) {
+			Some(PendingOutboundPayment::Retryable {
+				pending_amt_msat, pending_fee_msat, ..
+			}) => {
+				assert_eq!(*pending_amt_msat, 11);
+				assert!(
+					pending_fee_msat.unwrap() <= 10,
+					"pending fees {:?} exceed the 10 msat budget",
+					pending_fee_msat
+				);
+			},
+			_ => panic!("Unexpected payment state"),
+		}
 	}
 }
