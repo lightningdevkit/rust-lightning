@@ -1013,6 +1013,99 @@ mod tests {
 	};
 
 	#[test]
+	fn test_channel_details_after_splice_below_combined_reserves() {
+		use crate::chain::channelmonitor::ANTI_REORG_DELAY;
+		use crate::ln::functional_test_utils::*;
+		use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+		use crate::ln::splicing_tests::{
+			initiate_splice_out, lock_splice_after_blocks, splice_channel,
+		};
+		use crate::util::wallet_utils::WalletSourceSync;
+		use bitcoin::{Amount, TxOut};
+
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let mut victim_config = test_default_channel_config();
+		victim_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = true;
+		victim_config.reject_inbound_splices = false;
+		let mut peer_config = victim_config.clone();
+		peer_config.channel_handshake_config.their_channel_reserve_proportional_millionths =
+			100_000;
+		let node_chanmgrs =
+			create_node_chanmgrs(2, &node_cfgs, &[Some(peer_config), Some(victim_config)]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let peer_id = nodes[0].node.get_our_node_id();
+		let victim_id = nodes[1].node.get_our_node_id();
+		let temporary_id =
+			nodes[0].node.create_channel(victim_id, 100_000, 0, 42, None, None).unwrap();
+
+		// Model a peer choosing an accepted 10,000-sat dust limit. Only the
+		// peer's internal state is adjusted; the victim receives wire messages.
+		let mut open = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, victim_id);
+		open.common_fields.dust_limit_satoshis = 10_000;
+		assert_eq!(open.channel_reserve_satoshis, 10_000);
+		{
+			let per_peer_lock;
+			let mut peer_state_lock;
+			let channel =
+				get_channel_ref!(nodes[0], nodes[1], per_peer_lock, peer_state_lock, temporary_id);
+			channel.context_mut().holder_dust_limit_satoshis = 10_000;
+		}
+		handle_and_accept_open_channel(&nodes[1], peer_id, &open);
+		let accept = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, peer_id);
+		nodes[0].node.handle_accept_channel(victim_id, &accept);
+		let funding_tx = sign_funding_transaction(&nodes[0], &nodes[1], 100_000, temporary_id);
+		let (ready, channel_id) =
+			create_chan_between_nodes_with_value_confirm(&nodes[0], &nodes[1], &funding_tx);
+		let (announcement, peer_update, victim_update) =
+			create_chan_between_nodes_with_value_b(&nodes[0], &nodes[1], &ready);
+		update_nodes_with_chan_announce(&nodes, 0, 1, &announcement, &peer_update, &victim_update);
+		assert!(nodes[1].node.list_channels()[0]
+			.channel_type
+			.as_ref()
+			.unwrap()
+			.supports_anchor_zero_fee_commitments());
+
+		// Withdraw 90,000 sats, including the 183-sat splice transaction fee.
+		// The victim has zero balance and contributes nothing. The peer still
+		// satisfies its 10,000-sat reserve, so the splice is accepted.
+		let contribution = initiate_splice_out(
+			&nodes[0],
+			&nodes[1],
+			channel_id,
+			vec![TxOut {
+				value: Amount::from_sat(89_817),
+				script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+			}],
+		)
+		.unwrap();
+		assert_eq!(contribution.net_value().to_sat(), -90_000);
+		let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+		mine_transaction(&nodes[0], &splice_tx);
+		mine_transaction(&nodes[1], &splice_tx);
+		lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+		// The funding now has reserves of 10,000 + 354 sats against only
+		// 10,000 sats of funding, so listing the channel's HTLC limits must
+		// not underflow.
+		{
+			let per_peer_lock;
+			let mut peer_state_lock;
+			let channel =
+				get_channel_ref!(nodes[1], nodes[0], per_peer_lock, peer_state_lock, channel_id);
+			let funding = channel.funding();
+			let (peer_reserve, holder_reserve) =
+				funding.get_holder_counterparty_selected_channel_reserve_satoshis();
+			assert_eq!(funding.get_value_satoshis(), 10_000);
+			assert_eq!(peer_reserve + holder_reserve.unwrap(), 10_354);
+		}
+		let details = nodes[1].node.list_channels();
+		assert_eq!(details.len(), 1);
+		assert_eq!(details[0].inbound_htlc_maximum_msat, Some(0));
+		assert_eq!(details[0].counterparty.outbound_htlc_maximum_msat, Some(0));
+	}
+
+	#[test]
 	fn test_channel_details_serialization() {
 		#[allow(deprecated)]
 		let channel_details = ChannelDetails {
