@@ -12,7 +12,7 @@
 //! claim outputs on-chain.
 
 use crate::chain;
-use crate::chain::chaininterface::LowerBoundedFeeEstimator;
+use crate::chain::chaininterface::{LowerBoundedFeeEstimator, FEERATE_FLOOR_SATS_PER_KW};
 use crate::chain::channelmonitor;
 use crate::chain::channelmonitor::{
 	Balance, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER, COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE,
@@ -1292,12 +1292,30 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	check_spends!(timeout_tx[0], node2_commit_tx);
 	assert_eq!(timeout_tx[0].input.len(), 1);
 
-	// After one block, node 1 should also attempt to claim package 2.
+	// After one block, node 1 should also attempt to claim package 2. Raise the fee estimate
+	// first so that the claim is funded well above the feerate floor, and lower it again once
+	// the claim's feerate has been committed, so that we can check below that the fresh claim
+	// of the surviving inputs is funded at the feerate the evicted claim was funded at rather
+	// than at the current, lower estimate.
+	*nodes[1].fee_estimator.sat_per_kw.lock().unwrap() = 1000;
 	connect_blocks(&nodes[1], 1);
 	let timeout_tx = nodes[1].tx_broadcaster.txn_broadcast();
 	assert_eq!(timeout_tx.len(), 1);
 	check_spends!(timeout_tx[0], node2_commit_tx);
 	assert_eq!(timeout_tx[0].input.len(), 2);
+	// All of the claim's inputs spend the commitment transaction, so we can compute the
+	// feerate it was funded at from its outputs.
+	let evicted_claim_feerate_sat_per_kw = {
+		let tx = &timeout_tx[0];
+		let input_amount_sats = tx
+			.input
+			.iter()
+			.map(|txin| node2_commit_tx.output[txin.previous_output.vout as usize].value.to_sat())
+			.sum::<u64>();
+		let output_amount_sats = tx.output.iter().map(|outp| outp.value.to_sat()).sum::<u64>();
+		(input_amount_sats - output_amount_sats) * 1000 / tx.weight().to_wu()
+	};
+	*nodes[1].fee_estimator.sat_per_kw.lock().unwrap() = FEERATE_FLOOR_SATS_PER_KW;
 
 	// Force node 2 to broadcast an aggregated HTLC-Success transaction spending HTLCs 1 and 2.
 	// This will conflict with both of node 1's HTLC packages.
@@ -1367,6 +1385,28 @@ pub fn do_test_multiple_package_conflicts(p2a_anchor: bool) {
 	for conflict_in in &conflict_tx.input {
 		assert_ne!(txins[0].previous_output, conflict_in.previous_output);
 	}
+
+	// The confirmed conflicting spend evicted the aggregated claim transaction node 1 had
+	// previously broadcast, so its remaining claim is a fresh transaction rather than an RBF
+	// replacement of the evicted one. It should thus be funded at the feerate the evicted claim
+	// was funded at -- not bumped as an RBF replacement would require, and not restarted at the
+	// current, lower fee estimate either.
+	let claim_tx = &broadcasted_txs[0];
+	let input_amount_sats =
+		node2_commit_tx.output[txins[0].previous_output.vout as usize].value.to_sat();
+	let output_amount_sats = claim_tx.output.iter().map(|outp| outp.value.to_sat()).sum::<u64>();
+	let claim_feerate_sat_per_kw =
+		(input_amount_sats - output_amount_sats) * 1000 / claim_tx.weight().to_wu();
+	// The fee is rounded down from the claim's predicted weight, which may slightly exceed the
+	// actual weight of the signed transaction, so the resulting feerate can round a bit above
+	// the feerate it was funded at.
+	assert!(
+		claim_feerate_sat_per_kw >= evicted_claim_feerate_sat_per_kw * 99 / 100
+			&& claim_feerate_sat_per_kw <= evicted_claim_feerate_sat_per_kw * 101 / 100,
+		"Claiming tx paid {} sat/kW, expected ~{} sat/kW",
+		claim_feerate_sat_per_kw,
+		evicted_claim_feerate_sat_per_kw
+	);
 
 	// Node 1 should also extract the preimages from the mined transaction and claim them upstream.
 	//
