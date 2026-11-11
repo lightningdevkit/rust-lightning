@@ -12,7 +12,7 @@ use crate::ln::channel::{
 	FEE_SPIKE_BUFFER_FEE_INCREASE_MULTIPLE, MIN_AFFORDABLE_HTLC_COUNT,
 	MIN_CHAN_DUST_LIMIT_SATOSHIS,
 };
-use crate::ln::channel_state::ChannelDetails;
+use crate::ln::channel_state::{ChannelDetails, InboundHTLCStateDetails};
 use crate::ln::channelmanager::{PaymentId, RAACommitmentOrder, TrustedChannelFeatures};
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs::{self, BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
@@ -1763,6 +1763,117 @@ pub fn test_update_add_htlc_bolt2_receiver_check_max_htlc_limit() {
 	check_added_monitors(&nodes[1], 1);
 	let reason = ClosureReason::ProcessingError { err: err_msg.data };
 	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100000);
+}
+
+#[xtest(feature = "_externalize_tests")]
+pub fn test_inbound_htlc_count_limit_with_unacked_removal() {
+	for fulfill in [false, true] {
+		for zero_fee_commitments in [false, true] {
+			do_test_inbound_htlc_limit_with_unacked_removal(true, fulfill, zero_fee_commitments);
+		}
+	}
+}
+
+#[xtest(feature = "_externalize_tests")]
+pub fn test_inbound_htlc_value_limit_with_unacked_removal() {
+	for fulfill in [false, true] {
+		for zero_fee_commitments in [false, true] {
+			do_test_inbound_htlc_limit_with_unacked_removal(false, fulfill, zero_fee_commitments);
+		}
+	}
+}
+
+fn do_test_inbound_htlc_limit_with_unacked_removal(
+	count_limit: bool, fulfill: bool, zero_fee_commitments: bool,
+) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = zero_fee_commitments;
+	config.channel_handshake_config.our_htlc_minimum_msat = 1;
+	if count_limit {
+		config.channel_handshake_config.our_max_accepted_htlcs = 2;
+	} else {
+		config
+			.channel_handshake_config
+			.announced_channel_max_inbound_htlc_value_in_flight_percentage = 10;
+	}
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+	assert_eq!(
+		get_channel_type_features!(nodes[0], nodes[1], channel_id)
+			.supports_anchor_zero_fee_commitments(),
+		zero_fee_commitments,
+	);
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	let (route, payment_hash, payment_preimage, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], 5_000_000);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 5_000_000);
+	nodes[0]
+		.node
+		.send_payment_with_route(route, payment_hash, onion, PaymentId(payment_hash.0))
+		.unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let updates = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	let mut add = updates.update_add_htlcs[0].clone();
+	nodes[1].node.handle_update_add_htlc(node_a_id, &add);
+	do_commitment_signed_dance(&nodes[1], &nodes[0], &updates.commitment_signed, false, false);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	expect_payment_claimable!(nodes[1], payment_hash, payment_secret, 5_000_000);
+
+	if fulfill {
+		nodes[1].node.claim_funds(payment_preimage);
+		expect_payment_claimed!(nodes[1], payment_hash, 5_000_000);
+	} else {
+		nodes[1].node.fail_htlc_backwards(&payment_hash);
+		expect_and_process_pending_htlcs_and_htlc_handling_failed(
+			&nodes[1],
+			&[HTLCHandlingFailureType::Receive { payment_hash }],
+		);
+	}
+	check_added_monitors(&nodes[1], 1);
+	let removal = get_htlc_update_msgs(&nodes[1], &node_a_id);
+	assert_eq!(removal.update_fulfill_htlcs.len(), usize::from(fulfill));
+	assert_eq!(removal.update_fail_htlcs.len(), usize::from(!fulfill));
+	let expected_state = if fulfill {
+		InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFulfill
+	} else {
+		InboundHTLCStateDetails::AwaitingRemoteRevokeToRemoveFail
+	};
+	assert_eq!(
+		nodes[1].node.list_channels()[0].pending_inbound_htlcs[0].state,
+		Some(expected_state)
+	);
+
+	// Withhold the revoke_and_ack for the removal. The removed HTLC still occupies half
+	// the receiver's count or value limit, so only one more add fits.
+	add.htlc_id = 1;
+	nodes[1].node.handle_update_add_htlc(node_a_id, &add);
+	assert_eq!(nodes[1].node.list_channels().len(), 1);
+	check_added_monitors(&nodes[1], 0);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Send directly because an honest sender would count the unacknowledged removal too.
+	add.htlc_id = 2;
+	if !count_limit {
+		add.amount_msat = 1;
+	}
+	nodes[1].node.handle_update_add_htlc(node_a_id, &add);
+	assert!(nodes[1].node.list_channels().is_empty());
+	let err_msg = check_closed_broadcast(&nodes[1], 1, true).pop().unwrap();
+	let expected_error = if count_limit {
+		"Remote tried to push more than our max accepted HTLCs (2)"
+	} else {
+		"Remote HTLC add would put them over our max HTLC value (10000000)"
+	};
+	assert_eq!(err_msg.data, expected_error);
+	check_added_monitors(&nodes[1], 1);
+	let reason = ClosureReason::ProcessingError { err: err_msg.data };
+	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100_000);
 }
 
 #[xtest(feature = "_externalize_tests")]
