@@ -4790,23 +4790,6 @@ where
 				ChannelError::close(String::from("Remote HTLC add would overdraw remaining funds"))
 			})?;
 
-		if next_remote_commitment_stats.inbound_htlcs_count
-			> self.holder_max_accepted_htlcs as usize
-		{
-			return Err(ChannelError::close(format!(
-				"Remote tried to push more than our max accepted HTLCs ({})",
-				self.holder_max_accepted_htlcs,
-			)));
-		}
-		if next_remote_commitment_stats.inbound_htlcs_value_msat
-			> self.holder_max_htlc_value_in_flight_msat
-		{
-			return Err(ChannelError::close(format!(
-				"Remote HTLC add would put them over our max HTLC value ({})",
-				self.holder_max_htlc_value_in_flight_msat,
-			)));
-		}
-
 		// Check that the remote can afford to pay for this HTLC on-chain at the current
 		// feerate_per_kw, while maintaining their channel reserve (as required by the spec).
 		//
@@ -4846,21 +4829,40 @@ where
 			}
 		}
 
+		let next_local_commitment_stats = self
+			.get_next_local_commitment_stats(
+				funding,
+				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
+				NextCommitmentView::ValidatingPeerUpdate,
+				fee_spike_buffer_htlc,
+				self.feerate_per_kw,
+				dust_exposure_limiting_feerate,
+			)
+			.map_err(|()| {
+				ChannelError::close(String::from(
+					"Balance after HTLCs and anchors exhausted on local commitment",
+				))
+			})?;
+
+		// Include `LocalRemoved` HTLCs, which remain in our commitment until the counterparty
+		// acknowledges their removal with a revoke_and_ack.
+		if next_local_commitment_stats.inbound_htlcs_count > self.holder_max_accepted_htlcs as usize
+		{
+			return Err(ChannelError::close(format!(
+				"Remote tried to push more than our max accepted HTLCs ({})",
+				self.holder_max_accepted_htlcs,
+			)));
+		}
+		if next_local_commitment_stats.inbound_htlcs_value_msat
+			> self.holder_max_htlc_value_in_flight_msat
+		{
+			return Err(ChannelError::close(format!(
+				"Remote HTLC add would put them over our max HTLC value ({})",
+				self.holder_max_htlc_value_in_flight_msat,
+			)));
+		}
+
 		if funding.is_outbound() {
-			let next_local_commitment_stats = self
-				.get_next_local_commitment_stats(
-					funding,
-					Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
-					NextCommitmentView::ValidatingPeerUpdate,
-					fee_spike_buffer_htlc,
-					self.feerate_per_kw,
-					dust_exposure_limiting_feerate,
-				)
-				.map_err(|()| {
-					ChannelError::close(String::from(
-						"Balance after HTLCs and anchors exhausted on local commitment",
-					))
-				})?;
 			// Check that they won't violate our local required channel reserve by adding this HTLC.
 			if next_local_commitment_stats.holder_balance_before_fee_msat
 				< funding.counterparty_selected_channel_reserve_satoshis.unwrap() * 1000
