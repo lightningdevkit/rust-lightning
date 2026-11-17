@@ -5880,6 +5880,13 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 
 		let dust_exposure_limiting_feerate =
 			self.get_dust_exposure_limiting_feerate(&fee_estimator, funding.get_channel_type());
+		// A fee committed by the peer applies even while we await its revoke_and_ack.
+		// Announced fee updates are checked when the peer commits them, allowing other updates
+		// in the same batch to fund the new fee.
+		let feerate_per_kw = match self.pending_update_fee {
+			Some((feerate, FeeUpdateState::AwaitingRemoteRevokeToAnnounce)) => feerate,
+			_ => self.feerate_per_kw,
+		};
 		// Don't include outbound update_add_htlc's in the holding cell, or those which haven't yet been ACK'ed
 		// by the counterparty (ie. LocalAnnounced HTLCs)
 		// Don't include the extra fee spike buffer HTLC in calculations
@@ -5890,7 +5897,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
 				NextCommitmentView::ValidatingPeerUpdate,
 				fee_spike_buffer_htlc,
-				self.feerate_per_kw,
+				feerate_per_kw,
 				false,
 				dust_exposure_limiting_feerate,
 			)
@@ -5930,7 +5937,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
 				NextCommitmentView::ValidatingPeerUpdate,
 				fee_spike_buffer_htlc,
-				self.feerate_per_kw,
+				feerate_per_kw,
 				false,
 				dust_exposure_limiting_feerate,
 			)
@@ -18515,10 +18522,16 @@ mod tests {
 		}
 	}
 
+	enum PeerUpdate {
+		Add,
+		Fee,
+		FeeAndAdd { anchors: bool },
+	}
+
 	// Checks only fulfillments credit the peer for adds and fee increases before our acknowledgment.
 	// Rejects overspending and completes the commitment exchange for the accepted updates.
 	fn do_test_htlc_removal_credit_for_peer_updates_before_our_ack(
-		fulfill: bool, update_fee: bool,
+		fulfill: bool, update: PeerUpdate,
 	) {
 		use crate::events::HTLCHandlingFailureType;
 		use crate::ln::functional_test_utils::*;
@@ -18527,11 +18540,23 @@ mod tests {
 		use crate::ln::outbound_payment::RecipientOnionFields;
 
 		const NEW_FEERATE: u32 = 20_000;
+		let update_fee = !matches!(update, PeerUpdate::Add);
+		let add_htlc = !matches!(update, PeerUpdate::Fee);
+		let add_before_fulfill = update_fee && add_htlc;
+		let claim_msat = if add_before_fulfill { 60_000_000 } else { 10_000_000 };
+		let add_msat = if add_before_fulfill { 1_000_000 } else { 5_000_000 };
 		let chanmon_cfgs = create_chanmon_cfgs(2);
 		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-		let legacy_cfg = test_legacy_channel_config();
+		let mut config = test_legacy_channel_config();
+		config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx =
+			matches!(update, PeerUpdate::FeeAndAdd { anchors: true });
+		if add_before_fulfill {
+			config
+				.channel_handshake_config
+				.announced_channel_max_inbound_htlc_value_in_flight_percentage = 100;
+		}
 		let node_chanmgrs =
-			create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+			create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
 		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 		let (_, _, channel_id, _) = if update_fee {
 			create_announced_chan_between_nodes_with_value(&nodes, 1, 0, 100_000, 90_000_000)
@@ -18541,8 +18566,8 @@ mod tests {
 		let node_a_id = nodes[0].node.get_our_node_id();
 		let node_b_id = nodes[1].node.get_our_node_id();
 		let (route, payment_hash, payment_preimage, payment_secret) =
-			get_route_and_payment_hash!(nodes[0], nodes[1], 10_000_000);
-		let onion = RecipientOnionFields::secret_only(payment_secret, 10_000_000);
+			get_route_and_payment_hash!(nodes[0], nodes[1], claim_msat);
+		let onion = RecipientOnionFields::secret_only(payment_secret, claim_msat);
 		nodes[0]
 			.node
 			.send_payment_with_route(route, payment_hash, onion, PaymentId(payment_hash.0))
@@ -18552,7 +18577,7 @@ mod tests {
 		nodes[1].node.handle_update_add_htlc(node_a_id, &send_event.msgs[0]);
 		do_commitment_signed_dance(&nodes[1], &nodes[0], &send_event.commitment_msg, false, false);
 		expect_and_process_pending_htlcs(&nodes[1], false);
-		expect_payment_claimable!(nodes[1], payment_hash, payment_secret, 10_000_000);
+		expect_payment_claimable!(nodes[1], payment_hash, payment_secret, claim_msat);
 
 		let fee_estimator = LowerBoundedFeeEstimator::new(&chanmon_cfgs[0].fee_estimator);
 		let assert_unaffordable = |updates: &msgs::CommitmentUpdate| {
@@ -18608,7 +18633,7 @@ mod tests {
 		}
 
 		let (_, peer_payment_hash, peer_payment_secret) =
-			get_payment_preimage_hash(&nodes[0], Some(5_000_000), None);
+			get_payment_preimage_hash(&nodes[0], Some(add_msat), None);
 
 		// Stage the peer's next update directly so claim_funds batches it with the fulfillment.
 		// The update is affordable only after accounting for the fulfillment's credit.
@@ -18624,7 +18649,8 @@ mod tests {
 			assert!(fee_msat > channel.funding.value_to_self_msat);
 			channel.context.pending_update_fee =
 				Some((NEW_FEERATE, super::FeeUpdateState::Outbound));
-		} else {
+		}
+		if add_htlc {
 			let mut htlc = {
 				let per_peer_lock;
 				let mut peer_state_lock;
@@ -18639,7 +18665,7 @@ mod tests {
 				.unwrap();
 				channel.context.pending_outbound_htlcs[0].clone()
 			};
-			htlc.amount_msat = 5_000_000;
+			htlc.amount_msat = add_msat;
 			htlc.payment_hash = peer_payment_hash;
 			if let HTLCSource::OutboundRoute {
 				path,
@@ -18684,13 +18710,21 @@ mod tests {
 		}
 
 		nodes[1].node.claim_funds(payment_preimage);
-		expect_payment_claimed!(nodes[1], payment_hash, 10_000_000);
+		expect_payment_claimed!(nodes[1], payment_hash, claim_msat);
 		check_added_monitors(&nodes[1], 1);
 		let updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
 		assert_eq!(updates.update_fulfill_htlcs.len(), 1);
-		assert_eq!(updates.update_add_htlcs.len(), if update_fee { 0 } else { 1 });
+		assert_eq!(updates.update_add_htlcs.len(), usize::from(add_htlc));
 		assert_eq!(updates.update_fee.is_some(), update_fee);
 		assert_unaffordable(&updates);
+
+		if add_before_fulfill {
+			// The add fits at the committed rate; the later fulfillment funds the fee increase.
+			nodes[0].node.handle_update_fee(node_b_id, updates.update_fee.as_ref().unwrap());
+			nodes[0].node.handle_update_add_htlc(node_b_id, &updates.update_add_htlcs[0]);
+			assert_eq!(nodes[0].node.list_channels().len(), 1);
+			assert_unaffordable(&updates);
+		}
 
 		nodes[0]
 			.node
@@ -18698,8 +18732,10 @@ mod tests {
 		let mut overspend = updates.clone();
 		if let Some(fee) = &mut overspend.update_fee {
 			assert_eq!(fee.feerate_per_kw, NEW_FEERATE);
-			nodes[0].node.handle_update_fee(node_b_id, fee);
-			fee.feerate_per_kw = 30_000;
+			if !add_before_fulfill {
+				nodes[0].node.handle_update_fee(node_b_id, fee);
+			}
+			fee.feerate_per_kw = if add_before_fulfill { 100_000 } else { 30_000 };
 		} else {
 			let add = &mut overspend.update_add_htlcs[0];
 			nodes[0].node.handle_update_add_htlc(node_b_id, add);
@@ -18710,9 +18746,9 @@ mod tests {
 
 		do_commitment_signed_dance(&nodes[0], &nodes[1], &updates.commitment_signed, false, false);
 		expect_payment_sent!(nodes[0], payment_preimage, Some(0));
-		if !update_fee {
+		if add_htlc {
 			expect_and_process_pending_htlcs(&nodes[0], false);
-			expect_payment_claimable!(nodes[0], peer_payment_hash, peer_payment_secret, 5_000_000);
+			expect_payment_claimable!(nodes[0], peer_payment_hash, peer_payment_secret, add_msat);
 			check_added_monitors(&nodes[0], 0);
 		}
 		for (local, remote) in [(0, 1), (1, 0)] {
@@ -18729,6 +18765,8 @@ mod tests {
 			.unwrap();
 			if update_fee {
 				assert_eq!(channel.context.feerate_per_kw, NEW_FEERATE);
+			}
+			if !add_htlc {
 				assert!(channel.context.pending_inbound_htlcs.is_empty());
 				assert!(channel.context.pending_outbound_htlcs.is_empty());
 			} else if local == 0 {
@@ -18751,14 +18789,24 @@ mod tests {
 
 	#[test]
 	fn test_peer_update_fail_htlc_does_not_fund_peer_updates() {
-		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(false, false);
-		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(false, true);
+		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(false, PeerUpdate::Add);
+		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(false, PeerUpdate::Fee);
 	}
 
 	#[test]
 	fn test_update_fulfill_htlc_frees_liquidity_for_peer_updates_before_our_ack() {
-		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(true, false);
-		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(true, true);
+		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(true, PeerUpdate::Add);
+		do_test_htlc_removal_credit_for_peer_updates_before_our_ack(true, PeerUpdate::Fee);
+	}
+
+	#[test]
+	fn test_announced_fee_can_be_funded_after_htlc_add() {
+		for anchors in [false, true] {
+			do_test_htlc_removal_credit_for_peer_updates_before_our_ack(
+				true,
+				PeerUpdate::FeeAndAdd { anchors },
+			);
+		}
 	}
 
 	#[test]
