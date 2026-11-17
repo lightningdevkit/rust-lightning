@@ -2625,12 +2625,17 @@ fn do_test_accept_inbound_channel_from_trusted_peer_0reserve(
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&chan_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroReserve,
 					None,
@@ -2724,12 +2729,17 @@ pub(crate) fn setup_0reserve_no_outputs_channels<'a, 'b, 'c, 'd>(
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&chan_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroReserve,
 					None,
@@ -3246,12 +3256,17 @@ fn test_0reserve_zero_conf_combined() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&chan_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroConfZeroReserve,
 					None,

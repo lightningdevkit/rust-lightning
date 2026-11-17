@@ -2780,13 +2780,17 @@ mod tests {
 			assert_eq!(events.len(), 1);
 			match &events[0] {
 				Event::OpenChannelRequest {
-					temporary_channel_id, counterparty_node_id, ..
+					temporary_channel_id,
+					counterparty_node_id,
+					ref inbound_channel_request_counter,
+					..
 				} => {
 					$node_b
 						.node
 						.accept_inbound_channel(
 							temporary_channel_id,
 							counterparty_node_id,
+							*inbound_channel_request_counter,
 							42,
 							None,
 						)

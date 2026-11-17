@@ -1157,11 +1157,15 @@ pub fn do_test(mut data: &[u8], logger: &Arc<dyn Logger + MaybeSend + MaybeSync>
 					// Splice failed, inputs can be re-spent
 				},
 				Event::OpenChannelRequest {
-					temporary_channel_id, counterparty_node_id, ..
+					temporary_channel_id,
+					counterparty_node_id,
+					ref inbound_channel_request_counter,
+					..
 				} => {
 					let _ = loss_detector.manager.accept_inbound_channel(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						*inbound_channel_request_counter,
 						0,
 						None,
 					);
