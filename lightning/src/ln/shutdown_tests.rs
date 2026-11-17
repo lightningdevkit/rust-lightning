@@ -1062,10 +1062,21 @@ fn test_unsupported_anysegwit_upfront_shutdown_script() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match &events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			assert!(nodes[1]
 				.node
-				.accept_inbound_channel(temporary_channel_id, counterparty_node_id, 42, None,)
+				.accept_inbound_channel(
+					temporary_channel_id,
+					counterparty_node_id,
+					*inbound_channel_request_counter,
+					42,
+					None,
+				)
 				.is_err());
 		},
 		_ => panic!("Unexpected event"),
@@ -1140,10 +1151,21 @@ fn test_invalid_upfront_shutdown_script() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match &events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			assert!(nodes[1]
 				.node
-				.accept_inbound_channel(temporary_channel_id, counterparty_node_id, 42, None,)
+				.accept_inbound_channel(
+					temporary_channel_id,
+					counterparty_node_id,
+					*inbound_channel_request_counter,
+					42,
+					None,
+				)
 				.is_err());
 		},
 		_ => panic!("Unexpected event"),

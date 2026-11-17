@@ -127,6 +127,7 @@ use crate::types::features::{
 };
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::types::string::UntrustedString;
+use crate::util::atomic_counter::AtomicCounter;
 use crate::util::config::{
 	ChannelConfig, ChannelConfigOverrides, ChannelConfigUpdate, HTLCInterceptionFlags, UserConfig,
 };
@@ -1996,6 +1997,7 @@ pub(super) enum OpenChannelMessageRef<'a> {
 pub(super) struct InboundChannelRequest {
 	/// The original OpenChannel message.
 	pub open_channel_msg: OpenChannelMessage,
+	pub counter: u64,
 	/// The number of ticks remaining before the request expires.
 	pub ticks_remaining: i32,
 }
@@ -2406,7 +2408,9 @@ impl<
 /// # let error_message = "Channel force-closed";
 /// channel_manager.process_pending_events(&|event| {
 ///     match event {
-///         Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, ..  } => {
+///         Event::OpenChannelRequest {
+///             temporary_channel_id, counterparty_node_id, inbound_channel_request_counter, ..
+///         } => {
 ///             if !is_trusted(counterparty_node_id) {
 ///                 match channel_manager.force_close_broadcasting_latest_txn(
 ///                     &temporary_channel_id, &counterparty_node_id, error_message.to_string()
@@ -2419,7 +2423,8 @@ impl<
 ///
 ///             let user_channel_id = 43;
 ///             match channel_manager.accept_inbound_channel(
-///                 &temporary_channel_id, &counterparty_node_id, user_channel_id, None
+///                 &temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter,
+///                 user_channel_id, None
 ///             ) {
 ///                 Ok(()) => println!("Accepting channel {}", temporary_channel_id),
 ///                 Err(e) => println!("Error accepting channel {}: {:?}", temporary_channel_id, e),
@@ -3056,6 +3061,10 @@ pub struct ChannelManager<
 	pub(crate) pending_events: Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>,
 
 	pending_events_processor: AtomicU32,
+
+	/// Source of the counters handed out in [`events::Event::OpenChannelRequest`] to tie an
+	/// inbound channel request to the event it was announced in and the response to that event.
+	inbound_channel_request_counter: AtomicCounter,
 
 	/// A simple atomic flag to ensure only one task at a time can be processing HTLC forwards via
 	/// [`Self::process_pending_htlc_forwards`].
@@ -3994,6 +4003,7 @@ impl<
 
 			pending_events: Mutex::new(VecDeque::new()),
 			pending_events_processor: AtomicU32::new(0),
+			inbound_channel_request_counter: AtomicCounter::new(),
 			pending_htlc_forwards_processor: AtomicBool::new(false),
 			pending_background_events: Mutex::new(Vec::new()),
 			total_consistency_lock: RwLock::new(()),
@@ -11739,6 +11749,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// and the `counterparty_node_id` parameter is the id of the peer which has requested to open
 	/// the channel.
 	///
+	/// The `inbound_channel_request_counter` parameter identifies the specific request being
+	/// accepted, and must be the value the handled [`Event::OpenChannelRequest`] was generated
+	/// with, passed back unmodified. A counterparty may withdraw a channel request and re-use its
+	/// `temporary_channel_id` for a different request while the event is still pending; accepting
+	/// with any other counter than the event's will fail, ensuring only the request the user was
+	/// actually shown can be accepted.
+	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
 	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
@@ -11755,11 +11772,13 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// [`Event::ChannelClosed::user_channel_id`]: events::Event::ChannelClosed::user_channel_id
 	pub fn accept_inbound_channel(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		user_channel_id: u128, config_overrides: Option<ChannelConfigOverrides>,
+		inbound_channel_request_counter: u64, user_channel_id: u128,
+		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
+			inbound_channel_request_counter,
 			None,
 			user_channel_id,
 			config_overrides,
@@ -11771,6 +11790,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// zero-conf and zero-reserve features to be set for the channel, see a description of these
 	/// features in [`TrustedChannelFeatures`].
 	///
+	/// The `inbound_channel_request_counter` parameter must be the value the handled
+	/// [`Event::OpenChannelRequest`] was generated with, passed back unmodified. See
+	/// [`ChannelManager::accept_inbound_channel`] for details.
+	///
 	/// The `user_channel_id` parameter will be provided back in
 	/// [`Event::ChannelClosed::user_channel_id`] to allow tracking of which events correspond
 	/// with which `accept_inbound_channel`/`accept_inbound_channel_from_trusted_peer` call.
@@ -11779,12 +11802,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// [`Event::ChannelClosed::user_channel_id`]: events::Event::ChannelClosed::user_channel_id
 	pub fn accept_inbound_channel_from_trusted_peer(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
-		user_channel_id: u128, trusted_channel_features: TrustedChannelFeatures,
+		inbound_channel_request_counter: u64, user_channel_id: u128,
+		trusted_channel_features: TrustedChannelFeatures,
 		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
 		self.do_accept_inbound_channel(
 			temporary_channel_id,
 			counterparty_node_id,
+			inbound_channel_request_counter,
 			Some(trusted_channel_features),
 			user_channel_id,
 			config_overrides,
@@ -11794,6 +11819,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 	/// TODO(dual_funding): Allow contributions, pass intended amount and inputs
 	fn do_accept_inbound_channel(
 		&self, temporary_channel_id: &ChannelId, counterparty_node_id: &PublicKey,
+		inbound_channel_request_counter: u64,
 		trusted_channel_features: Option<TrustedChannelFeatures>, user_channel_id: u128,
 		config_overrides: Option<ChannelConfigOverrides>,
 	) -> Result<(), APIError> {
@@ -11825,12 +11851,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			Self::unfunded_channel_count(peer_state, self.best_block.read().unwrap().height)
 				== peer_state.total_channel_count();
 
-		// Find (and remove) the channel in the unaccepted table. If it's not there, something weird is
-		// happening and return an error. N.B. that we create channel with an outbound SCID of zero so
-		// that we can delay allocating the SCID until after we're sure that the checks below will
+		// Find (and remove) the channel in the unaccepted table. If it's not there, or if it
+		// doesn't match the counter the user responded with, something weird is happening and we
+		// return an error. N.B. that we create channel with an outbound SCID of zero so that we
+		// can delay allocating the SCID until after we're sure that the checks below will
 		// succeed.
-		let res = match peer_state.inbound_channel_request_by_id.remove(temporary_channel_id) {
-			Some(unaccepted_channel) => {
+		let res = match peer_state.inbound_channel_request_by_id.entry(*temporary_channel_id) {
+			hash_map::Entry::Occupied(entry)
+				if entry.get().counter == inbound_channel_request_counter =>
+			{
+				let unaccepted_channel = entry.remove();
 				let best_block_height = self.best_block.read().unwrap().height;
 				match unaccepted_channel.open_channel_msg {
 					OpenChannelMessage::V1(open_channel_msg) => InboundV1Channel::new(
@@ -11893,7 +11923,11 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					}),
 				}
 			},
-			None => {
+			// Either no request is pending under this `temporary_channel_id`, or the one that is
+			// belongs to a different event than the one the user responded to (e.g. because the
+			// peer withdrew its request and re-used the ID). In the latter case the pending
+			// request must be left alone - it has an event of its own the user has yet to see.
+			_ => {
 				let err_str = "No such channel awaiting to be accepted.".to_owned();
 				log_error!(logger, "{}", err_str);
 
@@ -12127,10 +12161,14 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		let mut pending_events = self.pending_events.lock().unwrap();
 		let is_announced = (common_fields.channel_flags & 1) == 1;
+		// Counters start at 1 so that an `OpenChannelRequest` event which was serialized without
+		// one (reading back as 0) can never match a live request.
+		let inbound_channel_request_counter = self.inbound_channel_request_counter.next() + 1;
 		pending_events.push_back((
 			events::Event::OpenChannelRequest {
 				temporary_channel_id: common_fields.temporary_channel_id,
 				counterparty_node_id: *counterparty_node_id,
+				inbound_channel_request_counter,
 				funding_satoshis: common_fields.funding_satoshis,
 				channel_negotiation_type: match msg {
 					OpenChannelMessageRef::V1(msg) => InboundChannelFunds::PushMsat(msg.push_msat),
@@ -12149,6 +12187,7 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					OpenChannelMessageRef::V1(msg) => OpenChannelMessage::V1(msg.clone()),
 					OpenChannelMessageRef::V2(msg) => OpenChannelMessage::V2(msg.clone()),
 				},
+				counter: inbound_channel_request_counter,
 				ticks_remaining: UNACCEPTED_INBOUND_CHANNEL_AGE_LIMIT_TICKS,
 			},
 		);
@@ -21118,6 +21157,7 @@ impl<
 
 			pending_events: Mutex::new(pending_events_read),
 			pending_events_processor: AtomicU32::new(0),
+			inbound_channel_request_counter: AtomicCounter::new(),
 			pending_htlc_forwards_processor: AtomicBool::new(false),
 			pending_background_events: Mutex::new(pending_background_events),
 			total_consistency_lock: RwLock::new(()),
@@ -22261,7 +22301,7 @@ mod tests {
 		// Test the API functions.
 		check_not_connected_to_peer_error(nodes[0].node.create_channel(unkown_public_key, 1_000_000, 500_000_000, 42, None, None), unkown_public_key);
 
-		check_unkown_peer_error(nodes[0].node.accept_inbound_channel(&channel_id, &unkown_public_key, 42, None), unkown_public_key);
+		check_unkown_peer_error(nodes[0].node.accept_inbound_channel(&channel_id, &unkown_public_key, 0, 42, None), unkown_public_key);
 
 		check_unkown_peer_error(nodes[0].node.close_channel(&channel_id, &unkown_public_key), unkown_public_key);
 
@@ -22291,7 +22331,7 @@ mod tests {
 		let error_message = "Channel force-closed";
 
 		// Test the API functions.
-		check_api_misuse_error(nodes[0].node.accept_inbound_channel(&channel_id, &counterparty_node_id, 42, None));
+		check_api_misuse_error(nodes[0].node.accept_inbound_channel(&channel_id, &counterparty_node_id, 0, 42, None));
 
 		check_channel_unavailable_error(nodes[0].node.close_channel(&channel_id, &counterparty_node_id), channel_id, counterparty_node_id);
 
@@ -22399,10 +22439,10 @@ mod tests {
 		nodes[1].node.handle_open_channel(last_random_pk, &open_channel_msg);
 		let events = nodes[1].node.get_and_clear_pending_events();
 		match events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			Event::OpenChannelRequest { temporary_channel_id, ref inbound_channel_request_counter, .. } => {
 				assert!(nodes[1]
 					.node
-					.accept_inbound_channel(&temporary_channel_id, &last_random_pk, 23, None,)
+					.accept_inbound_channel(&temporary_channel_id, &last_random_pk, *inbound_channel_request_counter, 23, None,)
 					.is_err())
 			},
 			_ => panic!("Unexpected event"),
@@ -22721,8 +22761,14 @@ mod tests {
 		let accepted = Cell::new(false);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
-				node.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 43, None)
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
+				node
+					.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter, 43, None)
 					.unwrap();
 				accepted.set(true);
 				core::future::ready(Ok::<(), ReplayEvent>(()))
@@ -22756,8 +22802,14 @@ mod tests {
 		let accepted = Cell::new(false);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
-				node.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 45, None)
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
+				node
+					.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter, 45, None)
 					.unwrap();
 				accepted.set(true);
 				Ok(())
@@ -22833,11 +22885,17 @@ mod tests {
 		let accepted = Cell::new(0);
 		let node = nodes[1].node;
 		let retry_handler = |event: Event| match event {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				counterparty_node_id,
+				inbound_channel_request_counter,
+				..
+			} => {
 				let user_channel_id = accepted.get() as u128 + 50;
 				node.accept_inbound_channel(
 					&temporary_channel_id,
 					&counterparty_node_id,
+					inbound_channel_request_counter,
 					user_channel_id,
 					None,
 				)
@@ -23112,9 +23170,9 @@ pub mod bench {
 		let events = node_b.get_and_clear_pending_events();
 		assert_eq!(events.len(), 1);
 		match &events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+			Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, ref inbound_channel_request_counter, .. } => {
 				node_b
-					.accept_inbound_channel(temporary_channel_id, counterparty_node_id, 42, None)
+					.accept_inbound_channel(temporary_channel_id, counterparty_node_id, *inbound_channel_request_counter, 42, None)
 					.unwrap();
 			},
 			_ => panic!("Unexpected event"),

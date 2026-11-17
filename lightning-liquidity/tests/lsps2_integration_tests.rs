@@ -3628,13 +3628,21 @@ fn assert_negotiated_delay_limit_enforced(
 
 	let events = client_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
-	let temporary_channel_id = match &events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => *temporary_channel_id,
+	let (temporary_channel_id, inbound_channel_request_counter) = match &events[0] {
+		Event::OpenChannelRequest {
+			temporary_channel_id, inbound_channel_request_counter, ..
+		} => (*temporary_channel_id, *inbound_channel_request_counter),
 		other => panic!("Unexpected event: {:?}", other),
 	};
 	client_node
 		.node
-		.accept_inbound_channel(&temporary_channel_id, &service_node_id, user_channel_id, None)
+		.accept_inbound_channel(
+			&temporary_channel_id,
+			&service_node_id,
+			inbound_channel_request_counter,
+			user_channel_id,
+			None,
+		)
 		.unwrap_or_else(|e| panic!("accept_inbound_channel failed: {:?}", e));
 
 	let accept_channel =
@@ -3838,12 +3846,17 @@ fn create_channel_with_manual_broadcast(
 	let events = client_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			client_node
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&service_node_id,
+					*inbound_channel_request_counter,
 					user_channel_id,
 					TrustedChannelFeatures::ZeroConf,
 					None,

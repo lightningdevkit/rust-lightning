@@ -75,12 +75,17 @@ fn do_test_open_channel(zero_conf: bool) {
 		let events = nodes[1].node.get_and_clear_pending_events();
 		assert_eq!(events.len(), 1, "Expected one event, got {}", events.len());
 		match &events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				ref inbound_channel_request_counter,
+				..
+			} => {
 				nodes[1]
 					.node
 					.accept_inbound_channel_from_trusted_peer(
 						temporary_channel_id,
 						&node_a_id,
+						*inbound_channel_request_counter,
 						0,
 						TrustedChannelFeatures::ZeroConf,
 						None,
@@ -439,12 +444,17 @@ fn do_test_funding_signed_0conf(signer_ops: Vec<SignerOp>) {
 		let events = nodes[1].node.get_and_clear_pending_events();
 		assert_eq!(events.len(), 1, "Expected one event, got {}", events.len());
 		match &events[0] {
-			Event::OpenChannelRequest { temporary_channel_id, .. } => {
+			Event::OpenChannelRequest {
+				temporary_channel_id,
+				ref inbound_channel_request_counter,
+				..
+			} => {
 				nodes[1]
 					.node
 					.accept_inbound_channel_from_trusted_peer(
 						temporary_channel_id,
 						&node_a_id,
+						*inbound_channel_request_counter,
 						0,
 						TrustedChannelFeatures::ZeroConf,
 						None,
