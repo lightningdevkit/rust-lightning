@@ -6297,13 +6297,23 @@ fn test_monitor_update_after_funding_spend() {
 	do_test_monitor_update_after_funding_spend(true);
 }
 
-#[test]
-fn test_stale_manager_with_since_applied_blocked_mon_update() {
+#[derive(Clone, Copy, PartialEq)]
+enum StaleManagerHtlcState {
+	// The HTLC was in the holding cell of the stale `ChannelManager` and has since been committed
+	// to the counterparty.
+	InHoldingCell,
+	// The HTLC was added in a blocked `ChannelMonitorUpdate` of the stale `ChannelManager` and the
+	// update has since been applied to the `ChannelMonitor`.
+	InBlockedMonUpdate,
+}
+
+fn do_test_stale_manager_with_since_sent_htlc(stale_manager_htlc_state: StaleManagerHtlcState) {
 	// When a `ChannelManager` is stale compared to a `ChannelMonitor`, it force-closes the channel
 	// on startup and fails backwards any HTLCs the counterparty was never committed to, including
-	// HTLCs added in a blocked `ChannelMonitorUpdate`. A blocked update may have since been
-	// applied to the `ChannelMonitor` and its commitment transaction sent to the counterparty, in
-	// which case the HTLCs must not be failed backwards.
+	// HTLCs in the holding cell and HTLCs added in a blocked `ChannelMonitorUpdate`. The holding
+	// cell may have since been freed or the blocked update applied to the `ChannelMonitor` and
+	// the commitment transaction sent to the counterparty, in which case the HTLCs must not be
+	// failed backwards.
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 	let persister;
@@ -6355,11 +6365,15 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	nodes[1].node.process_pending_htlc_forwards();
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	let stale_node_b_ser_holding_cell = nodes[1].node.encode();
 
 	nodes[1].node.handle_revoke_and_ack(node_c_id, &cs_raa);
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
-	let stale_node_b_ser = nodes[1].node.encode();
+	let stale_node_b_ser = match stale_manager_htlc_state {
+		StaleManagerHtlcState::InHoldingCell => stale_node_b_ser_holding_cell,
+		StaleManagerHtlcState::InBlockedMonUpdate => nodes[1].node.encode(),
+	};
 
 	// Handling the `PaymentSent` event releases the blocked `ChannelMonitorUpdate`, after which
 	// payment 2's HTLC is sent to C. Then move the `ChannelMonitor` beyond the stale
@@ -6435,6 +6449,16 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	do_commitment_signed_dance(&nodes[0], &nodes[1], &bs_claim.commitment_signed, false, false);
 	expect_payment_sent(&nodes[0], preimage_2, None, true, true);
 	expect_payment_forwarded!(nodes[1], nodes[0], nodes[2], Some(1000), false, true);
+}
+
+#[test]
+fn test_stale_manager_with_since_freed_holding_cell_htlc() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InHoldingCell);
+}
+
+#[test]
+fn test_stale_manager_with_since_applied_blocked_mon_update() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InBlockedMonUpdate);
 }
 
 #[derive(Clone, Copy, PartialEq)]
