@@ -17032,7 +17032,23 @@ where
 							},
 						);
 					}
+					let monitor_outbound_htlcs = monitor.get_all_current_outbound_htlcs();
 					for (source, hash, cp_id, chan_id) in shutdown_result.dropped_outbound_htlcs {
+						// HTLCs in the holding cell of the (stale) `ChannelManager` may have since
+						// been freed and sent to the counterparty. If the newer `ChannelMonitor` has
+						// such an HTLC in a counterparty commitment transaction, the counterparty
+						// may yet claim it, so we must leave it to the `ChannelMonitor` to resolve
+						// rather than failing it backwards.
+						if monitor_outbound_htlcs.contains_key(&source) {
+							let logger = WithChannelContext::from(
+								&args.logger,
+								&channel.context,
+								Some(hash),
+							);
+							log_info!(logger,
+								"Not failing HTLC which was in the holding cell of the (stale) ChannelManager as the ChannelMonitor will resolve it");
+							continue;
+						}
 						let reason = LocalHTLCFailureReason::ChannelClosed;
 						failed_htlcs.push((source, hash, cp_id, chan_id, reason, None));
 					}
