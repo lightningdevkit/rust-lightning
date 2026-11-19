@@ -4018,17 +4018,24 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		Ok(())
 	}
 
-	/// Returns the txid of the confirmed transaction which spends the funding output and, if it
-	/// has not reached its confirmation threshold yet, the height at which it confirmed.
-	fn confirmed_funding_spend(&self) -> Option<(Txid, Option<u32>)> {
-		self.funding_spend_confirmed.map(|txid| (txid, None)).or_else(|| {
-			self.onchain_events_awaiting_threshold_conf.iter().find_map(|event| match event.event {
-				OnchainEvent::FundingSpendConfirmation { .. } => {
-					Some((event.txid, Some(event.height)))
-				},
-				_ => None,
+	/// Returns the txid of the confirmed transaction which spends the funding output and the
+	/// maximum height at which it can have confirmed. Once the spend has reached its
+	/// confirmation threshold we no longer track the exact height, so we return an upper bound
+	/// on it instead: it cannot have confirmed later than `ANTI_REORG_DELAY - 1` blocks below
+	/// our current tip.
+	fn confirmed_funding_spend_max_height(&self) -> Option<(Txid, u32)> {
+		self.funding_spend_confirmed
+			.map(|txid| (txid, self.best_block.height.saturating_sub(ANTI_REORG_DELAY - 1)))
+			.or_else(|| {
+				self.onchain_events_awaiting_threshold_conf.iter().find_map(|event| {
+					match event.event {
+						OnchainEvent::FundingSpendConfirmation { .. } => {
+							Some((event.txid, event.height))
+						},
+						_ => None,
+					}
+				})
 			})
-		})
 	}
 
 	/// Provides a payment_hash->payment_preimage mapping. Will be automatically pruned when all
@@ -4054,7 +4061,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			});
 
 		let (confirmed_spend_txid, confirmed_spend_height) =
-			if let Some((txid, height)) = self.confirmed_funding_spend() {
+			if let Some((txid, height)) = self.confirmed_funding_spend_max_height() {
 				(txid, height)
 			} else {
 				return;
@@ -4068,7 +4075,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				let htlc_claim_reqs = self.get_counterparty_output_claims_for_preimage(*payment_preimage, funding_spent, $commitment_number, $txid, $htlcs, confirmed_spend_height);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
-					htlc_claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
+					htlc_claim_reqs, confirmed_spend_height, self.best_block.height, broadcaster,
 					conf_target, &self.destination_script, fee_estimator, logger,
 				);
 			}
@@ -4114,15 +4121,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				None
 			};
 			if let Some(holder_commitment_tx) = holder_commitment_tx {
-				// Assume that the broadcasted commitment transaction confirmed in the current best
-				// block. Even if not, its a reasonable metric for the bump criteria on the HTLC
-				// transactions.
+				// Use the (possibly upper-bounded, see `confirmed_funding_spend_max_height`) height at which
+				// the commitment transaction confirmed rather than the current best block, as the
+				// claims we generate here must survive a reorg of the blocks on top of it.
 				let (claim_reqs, _) = self.get_broadcasted_holder_claims(
-					funding_spent, holder_commitment_tx, self.best_block.height,
+					funding_spent, holder_commitment_tx, confirmed_spend_height,
 				);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
-					claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
+					claim_reqs, confirmed_spend_height, self.best_block.height, broadcaster,
 					conf_target, &self.destination_script, fee_estimator, logger,
 				);
 			}
@@ -5336,7 +5343,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&self, preimage: PaymentPreimage, funding_spent: &FundingScope, commitment_number: u64,
 		commitment_txid: Txid,
 		per_commitment_option: Option<&Vec<(HTLCOutputInCommitment, Option<Box<HTLCSource>>)>>,
-		confirmation_height: Option<u32>,
+		confirmation_height: u32,
 	) -> Vec<PackageTemplate> {
 		let per_commitment_claimable_data = match per_commitment_option {
 			Some(outputs) => outputs,
@@ -5359,7 +5366,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 								preimage,
 								htlc.clone(),
 								funding_spent.channel_parameters.clone(),
-								confirmation_height,
+								Some(confirmation_height),
 							),
 						);
 						Some(PackageTemplate::build_package(
@@ -6358,7 +6365,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		// Claims of irrevocably spent HTLC outputs can never confirm.
-		if let Some((txid, _)) = self.confirmed_funding_spend() {
+		if let Some((txid, _)) = self.confirmed_funding_spend_max_height() {
 			let best_height = self.best_block.height;
 			let resolved_outputs = self.htlcs_resolved_on_chain.iter()
 				.filter_map(|htlc| htlc.commitment_tx_output_idx);
