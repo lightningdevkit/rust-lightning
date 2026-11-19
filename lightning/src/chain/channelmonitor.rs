@@ -4048,8 +4048,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			return;
 		}
 		let conf_target = self.closure_conf_target();
+		// The funding output exists as of the block the funding transaction confirmed in. If its
+		// we're not sure, assume that it has at least ANTI_REORG_DELAY confirmations, as we can
+		// just hold onto our funding spends in any case.
+		let funding_conf_height = self
+			.alternative_funding_confirmed
+			.map(|(_, height)| height)
+			.unwrap_or(self.best_block.height.saturating_sub(ANTI_REORG_DELAY - 1));
 		self.onchain_tx_handler.update_claims_view_from_requests(
-			claimable_outpoints, self.best_block.height, self.best_block.height, broadcaster,
+			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
 			conf_target, &self.destination_script, fee_estimator, logger,
 		);
 	}
