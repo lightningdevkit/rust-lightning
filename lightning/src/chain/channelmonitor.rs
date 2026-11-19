@@ -4228,8 +4228,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			return;
 		}
 		let conf_target = self.closure_conf_target();
+		// The funding output exists as of the block the funding transaction confirmed in. Only a
+		// reorg of that block may drop the claim on it, not a reorg of the tip we happened to
+		// close at. The fallback only applies if the funding transaction has not confirmed (yet),
+		// in which case a reorg of the tip may indeed remove it.
+		let funding_conf_height = self
+			.alternative_funding_confirmed
+			.map(|(_, height, _)| height)
+			.or(self.funding_tx_confirmed_in.map(|(height, _)| height))
+			.unwrap_or(self.best_block.height);
 		self.onchain_tx_handler.update_claims_view_from_requests(
-			claimable_outpoints, self.best_block.height, self.best_block.height, broadcaster,
+			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
 			conf_target, &self.destination_script, fee_estimator, logger,
 		);
 	}
