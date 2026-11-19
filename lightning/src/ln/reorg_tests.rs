@@ -817,6 +817,97 @@ fn test_htlc_preimage_claim_prev_counterparty_commitment_after_current_counterpa
 	assert_eq!(htlc_preimage_tx.input[0].witness.second_to_last().unwrap(), &payment_preimage.0[..]);
 }
 
+fn do_test_late_htlc_preimage_claim_survives_tip_reorg(holder_commitment: bool) {
+	// We learn the preimage for an HTLC only after the confirmed commitment transaction has
+	// reached `ANTI_REORG_DELAY` confirmations, at which point the monitor no longer tracks the
+	// exact height at which it confirmed. The claim we generate must not be considered reorged
+	// out (and dropped) when only the blocks on top of the commitment transaction get
+	// disconnected.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_default_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	*nodes[1].connect_style.borrow_mut() = ConnectStyle::FullBlockViaListen;
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	// Route an HTLC which we will claim onchain with the preimage.
+	let (payment_preimage, payment_hash, ..) = route_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+
+	// Force close with either the holder or the counterparty commitment and confirm it on
+	// nodes[1].
+	let (closer, closer_counterparty) =
+		if holder_commitment { (1, node_id_0) } else { (0, node_id_1) };
+	let message = "Channel force-closed".to_owned();
+	nodes[closer]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &closer_counterparty, message.clone())
+		.unwrap();
+	check_closed_broadcast(&nodes[closer], 1, true);
+	check_added_monitors(&nodes[closer], 1);
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[closer], 1, reason, false, &[closer_counterparty], 100000);
+
+	let mut txn = nodes[closer].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	let commitment_tx = txn.pop().unwrap();
+	check_spends!(commitment_tx, funding_tx);
+
+	mine_transaction(&nodes[1], &commitment_tx);
+	if !holder_commitment {
+		let reason = ClosureReason::CommitmentTxConfirmed;
+		check_closed_event(&nodes[1], 1, reason, false, &[node_id_0], 100000);
+		check_closed_broadcast(&nodes[1], 1, true);
+		check_added_monitors(&nodes[1], 1);
+	}
+
+	// Let the commitment transaction reach `ANTI_REORG_DELAY` confirmations before providing the
+	// preimage, which should result in a single claim of the HTLC output.
+	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
+	nodes[1].tx_broadcaster.txn_broadcast();
+
+	get_monitor!(nodes[1], chan_id).provide_payment_preimage_unsafe_legacy(
+		&payment_hash,
+		&payment_preimage,
+		&nodes[1].tx_broadcaster,
+		&LowerBoundedFeeEstimator(nodes[1].fee_estimator),
+		&nodes[1].logger,
+	);
+
+	let mut txn = nodes[1].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	let htlc_claim_tx = txn.pop().unwrap();
+	check_spends!(htlc_claim_tx, commitment_tx);
+	assert!(get_monitor!(nodes[1], chan_id).has_pending_claims());
+
+	// Reorg out only the current tip, leaving the commitment transaction confirmed. The claim must
+	// still be tracked and rebroadcast.
+	disconnect_blocks(&nodes[1], 1);
+	connect_blocks(&nodes[1], 1);
+	assert!(get_monitor!(nodes[1], chan_id).has_pending_claims());
+
+	nodes[1].tx_broadcaster.txn_broadcast();
+	nodes[1].chain_monitor.chain_monitor.rebroadcast_pending_claims();
+	let mut txn = nodes[1].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	let htlc_claim_tx_rebroadcast = txn.pop().unwrap();
+	check_spends!(htlc_claim_tx_rebroadcast, commitment_tx);
+	assert_eq!(
+		htlc_claim_tx_rebroadcast.input[0].previous_output,
+		htlc_claim_tx.input[0].previous_output
+	);
+}
+
+#[test]
+fn test_late_htlc_preimage_claim_survives_tip_reorg() {
+	do_test_late_htlc_preimage_claim_survives_tip_reorg(false);
+	do_test_late_htlc_preimage_claim_survives_tip_reorg(true);
+}
+
 fn do_test_retries_own_commitment_broadcast_after_reorg(keyed_anchors: bool, p2a_anchor: bool, revoked_counterparty_commitment: bool) {
 	// Tests that a node will retry broadcasting its own commitment after seeing a confirmed
 	// counterparty commitment be reorged out.
