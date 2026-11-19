@@ -1127,6 +1127,56 @@ fn test_late_htlc_preimage_claim_survives_tip_reorg() {
 	do_test_late_htlc_preimage_claim_survives_tip_reorg(true);
 }
 
+#[test]
+fn test_holder_force_close_funding_claim_survives_tip_reorg() {
+	// The claim on the funding output which a holder force-close registers must survive a reorg
+	// of the block that was our tip at the time of the close, as long as the funding transaction
+	// itself remains confirmed. Otherwise we'd silently stop rebroadcasting and fee-bumping the
+	// commitment transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	*nodes[0].connect_style.borrow_mut() = ConnectStyle::FullBlockViaListen;
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	// Connect a few blocks so that the funding transaction's confirmation height is well below
+	// our tip when we force close.
+	connect_blocks(&nodes[0], 10);
+
+	// Force close, broadcasting the latest holder commitment transaction.
+	let message = "Channel force-closed".to_owned();
+	nodes[0]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &node_id_1, message.clone())
+		.unwrap();
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100000);
+	handle_bump_close_event(&nodes[0]);
+
+	let mut txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	let commitment_tx = txn.pop().unwrap();
+	check_spends!(commitment_tx, funding_tx);
+
+	// Reorg out only the current tip. The claim on the funding output must still be tracked.
+	disconnect_blocks(&nodes[0], 1);
+	connect_blocks(&nodes[0], 1);
+	assert!(get_monitor!(nodes[0], chan_id).has_pending_claims());
+
+	nodes[0].tx_broadcaster.txn_broadcast();
+	let _ = nodes[0].chain_monitor.chain_monitor.get_and_clear_pending_events();
+	nodes[0].chain_monitor.chain_monitor.rebroadcast_pending_claims();
+	handle_bump_close_event(&nodes[0]);
+	let mut txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	check_spends!(txn[0], funding_tx);
+}
+
 fn do_test_retries_own_commitment_broadcast_after_reorg(
 	keyed_anchors: bool, p2a_anchor: bool, revoked_counterparty_commitment: bool,
 ) {
