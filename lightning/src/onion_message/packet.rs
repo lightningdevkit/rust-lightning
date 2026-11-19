@@ -363,7 +363,10 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 				Ok(Payload::Forward(ForwardControlTlvs::Unblinded(tlvs)))
 			},
 			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Dummy, used_aad }) => {
-				if message_type.is_some() || forwarded_message.is_some() || has_unknown_control_tlv
+				if message_type.is_some()
+					|| reply_path.is_some()
+					|| forwarded_message.is_some()
+					|| has_unknown_control_tlv
 				{
 					return Err(DecodeError::InvalidValue);
 				}
