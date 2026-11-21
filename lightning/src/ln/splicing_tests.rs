@@ -8456,6 +8456,78 @@ fn test_queued_contribution_retried_after_fresh_splice_fails_post_lock() {
 }
 
 #[test]
+fn test_peer_output_cannot_revive_stale_splice_out_rbf() {
+	// A stale splice-out fee bump must be rejected even when a later splice attempt commits to the
+	// same output scripts: the peer can copy one of our prior withdrawal scripts into its own
+	// peer-only contribution, which stores no contribution of ours. Each contribution is also
+	// bound to the funding outpoint the attempt it was built against spends, which any splice
+	// that locks in changes.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 100_000_000);
+
+	// Node 0 authorizes a withdrawal to a recipient controlled by its channel peer.
+	let withdrawal = TxOut {
+		value: Amount::from_sat(20_000),
+		script_pubkey: nodes[1].wallet_source.get_change_script().unwrap(),
+	};
+	let contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, vec![withdrawal.clone()]).unwrap();
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	assert!(splice_tx.output.contains(&withdrawal));
+
+	// Keep a fee bump for the withdrawal outside ChannelManager while the splice confirms. It
+	// reuses the pending splice's withdrawal, so it records it as inherited rather than reserving
+	// it.
+	let rbf_template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	let rbf_feerate = rbf_template.min_rbf_feerate().unwrap();
+	let stale_contribution =
+		rbf_template.with_prior_contribution(rbf_feerate, FeeRate::MAX).build().unwrap();
+	assert!(stale_contribution.inputs().is_empty());
+	assert_eq!(stale_contribution.outputs(), &[withdrawal.clone()]);
+	assert!(stale_contribution.pending_components().is_some());
+
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	// The peer starts a different splice spending the new funding outpoint, copying only the
+	// withdrawal's script -- with a different amount -- into its own contribution.
+	let copied_output =
+		TxOut { value: Amount::from_sat(1_000), script_pubkey: withdrawal.script_pubkey.clone() };
+	let peer_contribution =
+		initiate_splice_out(&nodes[1], &nodes[0], channel_id, vec![copied_output]).unwrap();
+	let (peer_splice_tx, _) = splice_channel(&nodes[1], &nodes[0], channel_id, peer_contribution);
+	assert_ne!(splice_tx.input[0].previous_output, peer_splice_tx.input[0].previous_output);
+	assert!(nodes[0]
+		.node
+		.splice_channel(&channel_id, &node_id_1)
+		.unwrap()
+		.prior_contribution()
+		.is_none());
+
+	// The stale fee bump must not repeat the withdrawal the confirmed splice already paid. The
+	// peer-only candidate stores no contribution of ours, so the recorded withdrawal is no longer
+	// committed by us, and the fee bump's funding outpoint binding independently names the attempt
+	// that spent it.
+	assert_eq!(
+		nodes[0].node.funding_contributed(&channel_id, &node_id_1, stale_contribution, None),
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::ContributionInvalid,
+		})
+	);
+	// Nothing is discarded: the stale contribution reserved nothing itself.
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert_no_queued_splice(&nodes[0], &channel_id);
+}
+
+#[test]
 fn test_splice_pending_htlcs() {
 	let mut config = test_default_channel_config();
 	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
