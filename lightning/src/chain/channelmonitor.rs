@@ -4435,7 +4435,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		for update in updates.updates.iter() {
 			match update {
 				ChannelMonitorUpdateStep::LatestCounterpartyCommitmentTXInfo {
-					htlc_outputs, ..
+					htlc_outputs, commitment_txid, ..
 				} => {
 					// Only outbound HTLCs have a source; inbound ones are `None`
 					// and skipped by the `filter_map`.
@@ -4443,6 +4443,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						htlc_outputs.iter().filter_map(|(htlc, source)| {
 							source.as_ref().map(|s| (&**s, htlc.payment_hash, htlc.amount_msat))
 						}),
+						core::iter::once(*commitment_txid),
 						logger,
 					);
 				},
@@ -4470,6 +4471,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 					});
 					self.fail_htlcs_from_update_after_funding_spend(
 						nondust.chain(dust),
+						commitment_txs.iter().map(|tx| tx.trust().txid()),
 						logger,
 					);
 				},
@@ -4597,9 +4599,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// Only truly new HTLCs (not present in any previously-known commitment) need to be failed
 	/// here. HTLCs that were already tracked by the monitor will be handled by the existing
 	/// `fail_unbroadcast_htlcs` logic when the spending transaction confirms.
-	fn fail_htlcs_from_update_after_funding_spend<'a, L: Logger>(
+	///
+	/// `update_commitment_txids` are the txids of the counterparty commitments carried by the
+	/// update. They allow deducing which HTLCs were already known to this monitor prior to the
+	/// update: of the current and prev counterparty commitments we track, any whose txid is not
+	/// among them predates the update. That includes the unchanged current counterparty
+	/// commitment when the update was rejected before changing any commitments, in which case
+	/// HTLCs it carries must not be failed while their on-chain output remains unspent.
+	fn fail_htlcs_from_update_after_funding_spend<
+		'a,
+		I: Iterator<Item = Txid> + Clone,
+		L: Logger,
+	>(
 		&mut self, htlcs: impl Iterator<Item = (&'a HTLCSource, PaymentHash, u64)>,
-		logger: &WithContext<L>,
+		update_commitment_txids: I, logger: &WithContext<L>,
 	) {
 		let pending_spend_entry = self
 			.onchain_events_awaiting_threshold_conf
@@ -4610,14 +4623,23 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			return;
 		}
 
-		// Check HTLC sources against all previously-known commitments to find truly new
-		// ones. After the update has been applied, `prev_counterparty_commitment_txid` holds
-		// what was `current` before this update, so it represents the already-known
-		// counterparty state. HTLCs already present in any of these will be handled by
-		// `fail_unbroadcast_htlcs` when the spending transaction confirms.
+		// Check HTLC sources against the current and prev counterparty commitments to find
+		// truly new ones, skipping commitments the update introduced. When the update applied
+		// cleanly, the current counterparty commitment is the one it introduced and is skipped,
+		// leaving `prev_counterparty_commitment_txid` as the already-known state. When the
+		// update was rejected before changing any commitments, both predate the update. HTLCs
+		// already present in either will be handled by `fail_unbroadcast_htlcs` when the
+		// spending transaction confirms.
 		let is_source_known = |source: &HTLCSource| {
-			if let Some(ref txid) = self.funding.prev_counterparty_commitment_txid {
-				if let Some(htlc_list) = self.funding.counterparty_claimable_outpoints.get(txid) {
+			let known_commitment_txids = [
+				self.funding.current_counterparty_commitment_txid,
+				self.funding.prev_counterparty_commitment_txid,
+			];
+			for txid in known_commitment_txids.into_iter().flatten() {
+				if update_commitment_txids.clone().any(|update_txid| update_txid == txid) {
+					continue;
+				}
+				if let Some(htlc_list) = self.funding.counterparty_claimable_outpoints.get(&txid) {
 					if htlc_list.iter().any(|(_, s)| s.as_ref().map(|s| s.as_ref()) == Some(source))
 					{
 						return true;
