@@ -3413,39 +3413,48 @@ impl PendingFunding {
 		feerate_sat_per_kw >= min_feerate
 	}
 
-	/// The inputs and output scripts committed to this splice's live attempts: the negotiated
-	/// candidates and any contribution of ours in the round still under negotiation. Every part of
-	/// a candidate's transaction counts when it stores no contribution of ours.
-	fn committed_funding_parts(&self) -> (Vec<bitcoin::OutPoint>, Vec<&bitcoin::Script>) {
+	/// The inputs and output scripts of our contributions committed to this splice's live attempts:
+	/// the contribution of ours stored on each negotiated candidate, if any, and any in the round
+	/// still under negotiation.
+	fn contributed_funding_parts(&self) -> (Vec<bitcoin::OutPoint>, Vec<&bitcoin::Script>) {
 		let mut inputs = Vec::new();
 		let mut output_scripts = Vec::new();
 		for candidate in &self.negotiated_candidates {
-			match candidate.contribution.as_ref() {
-				Some(contribution) => {
-					inputs.extend(contribution.contributed_inputs());
-					output_scripts.extend(contribution.contributed_outputs());
-				},
-				None => {
-					// A candidate stores no contribution of ours when only the counterparty
-					// contributed, but also when it was read from 0.2 data, which did not record
-					// contributions. Every part of its transaction counts to cover the latter. Once
-					// upgrading from 0.2 is no longer supported, only the stored contributions need
-					// to be consulted.
-					let transaction = candidate
-						.funding
-						.funding_transaction
-						.as_ref()
-						.expect("negotiated candidate must have a funding transaction");
-					inputs.extend(transaction.input.iter().map(|txin| txin.previous_output));
-					output_scripts.extend(
-						transaction.output.iter().map(|txout| txout.script_pubkey.as_script()),
-					);
-				},
+			if let Some(contribution) = candidate.contribution.as_ref() {
+				inputs.extend(contribution.contributed_inputs());
+				output_scripts.extend(contribution.contributed_outputs());
 			}
 		}
 		if let Some(contribution) = self.negotiation_contribution.as_ref() {
 			inputs.extend(contribution.contributed_inputs());
 			output_scripts.extend(contribution.contributed_outputs());
+		}
+		(inputs, output_scripts)
+	}
+
+	/// The inputs and output scripts committed to this splice's live attempts: everything of
+	/// [`Self::contributed_funding_parts`], plus every part of a candidate's transaction when it
+	/// stores no contribution of ours. A candidate stores no contribution of ours when only the
+	/// counterparty contributed, but also when it was read from 0.2 data, which did not record
+	/// contributions -- counting every part of its transaction covers the latter.
+	///
+	/// This is used in place of [`Self::contributed_funding_parts`] to support detecting funding
+	/// parts from splices originating in LDK 0.2. Once upgrading from 0.2 is no longer supported,
+	/// only the stored contributions need to be consulted.
+	fn committed_funding_parts(&self) -> (Vec<bitcoin::OutPoint>, Vec<&bitcoin::Script>) {
+		let (mut inputs, mut output_scripts) = self.contributed_funding_parts();
+		for candidate in &self.negotiated_candidates {
+			if candidate.contribution.is_some() {
+				continue;
+			}
+			let transaction = candidate
+				.funding
+				.funding_transaction
+				.as_ref()
+				.expect("negotiated candidate must have a funding transaction");
+			inputs.extend(transaction.input.iter().map(|txin| txin.previous_output));
+			output_scripts
+				.extend(transaction.output.iter().map(|txout| txout.script_pubkey.as_script()));
 		}
 		(inputs, output_scripts)
 	}
@@ -12426,19 +12435,25 @@ where
 				.as_ref()
 				.expect("Promoted splice funding should have a funding transaction");
 
+			let promoted_inputs: Vec<bitcoin::OutPoint> =
+				promoted_tx.input.iter().map(|input| input.previous_output).collect();
+			let promoted_output_scripts: Vec<&bitcoin::Script> =
+				promoted_tx.output.iter().map(|output| output.script_pubkey.as_script()).collect();
 			let is_queued_contribution_conflicting = match self.quiescent_action.as_ref() {
 				Some(QuiescentAction::Splice { contribution, .. }) => {
-					contribution.contributed_inputs().any(|input| {
-						promoted_tx.input.iter().any(|promoted| input == promoted.previous_output)
-					}) || contribution.contributed_outputs().any(|output| {
-						promoted_tx
-							.output
-							.iter()
-							.any(|promoted| output == promoted.script_pubkey.as_script())
-					})
+					contribution.contributed_inputs().any(|input| promoted_inputs.contains(&input))
+						|| contribution
+							.contributed_outputs()
+							.any(|output| promoted_output_scripts.contains(&output))
 				},
 				_ => false,
 			};
+			let promoted_funding_outpoint = pending_splice.negotiated_candidates
+				[promoted_candidate_idx]
+				.funding
+				.get_funding_txo()
+				.expect("Promoted splice funding should have a funding_txo")
+				.into_bitcoin_outpoint();
 			let queued_splice_failed = if is_queued_contribution_conflicting {
 				#[allow(irrefutable_let_patterns)]
 				let QuiescentAction::Splice { contribution, .. } = self
@@ -12452,15 +12467,32 @@ where
 				// record covers what it inherited, so anything else it shares with the promoted
 				// transaction was added back and is released, as it is for a round negotiated after
 				// the promoted one.
-				Some(SpliceFundingFailed::from_contribution(contribution))
+				//
+				// The contribution is re-bound to the promoted funding outpoint, so that retrying
+				// it is not rejected as stale, only if it inherited nothing the promoted
+				// transaction spends. Otherwise it is an RBF of the promoted one and its record
+				// still names the inherited parts the promoted transaction consumed, so retrying
+				// it would spend or pay them again: it keeps its stale binding, refusing a retry.
+				let inherited_promoted_part = contribution
+					.records_any_committed_part(&promoted_inputs, &promoted_output_scripts);
+				let mut splice_funding_failed =
+					SpliceFundingFailed::from_contribution(contribution);
+				if !inherited_promoted_part {
+					splice_funding_failed
+						.contribution
+						.clear_pending_components(promoted_funding_outpoint);
+				}
+				Some(splice_funding_failed)
 			} else {
 				// The promoted transaction uses nothing a queued contribution holds, and every
 				// round it could have inherited from is being replaced, so it now owns all of its
-				// reservations: a later failure must release all of them.
+				// reservations: a later failure must release all of them. The contribution is
+				// about to run as a fresh splice against the promoted funding outpoint, so bind
+				// it to that rather than the outpoint its build was stamped with.
 				if let Some(QuiescentAction::Splice { contribution, .. }) =
 					self.quiescent_action.as_mut()
 				{
-					contribution.clear_pending_components();
+					contribution.clear_pending_components(promoted_funding_outpoint);
 				}
 				None
 			};
@@ -13653,19 +13685,30 @@ where
 			});
 		}
 
-		// Reject the contribution if its record of inherited inputs and outputs names anything no
-		// live splice attempt still commits to: it was built against splice state that no longer
-		// exists (a stale template), and the caller should build a new contribution from a fresh
-		// one. The rejection releases what the contribution reserved itself.
+		// Reject the contribution if its record of inherited inputs and outputs names anything we
+		// no longer contribute to a live splice attempt, or it is bound to a funding outpoint no
+		// live attempt spends: it was built against splice state that no longer exists (a stale
+		// template), and the caller should build a new contribution from a fresh one. The
+		// rejection releases what the contribution reserved itself.
+		//
+		// Only what we contribute counts as committed here: a peer-only candidate's parts, which
+		// can repeat the output scripts of our own prior withdrawals, must not make a stale record
+		// look fresh. A candidate read from 0.2 data stores no contribution of ours, but such a
+		// splice cannot be RBF'd anyway, so nothing stale can be revived against it.
 		let (committed_inputs, committed_output_scripts) = self
 			.pending_splice
 			.as_ref()
-			.map(|pending_splice| pending_splice.committed_funding_parts())
+			.map(|pending_splice| pending_splice.contributed_funding_parts())
 			.unwrap_or_default();
-		if contribution.is_stale(&committed_inputs, &committed_output_scripts) {
+		let funding_outpoint = self
+			.funding
+			.get_funding_txo()
+			.expect("funding_txo should be set")
+			.into_bitcoin_outpoint();
+		if contribution.is_stale(funding_outpoint, &committed_inputs, &committed_output_scripts) {
 			log_error!(
 				logger,
-				"Channel {} rejecting stale funding contribution: its inherited inputs and outputs no longer match the pending splice state; build a new contribution from a fresh FundingTemplate",
+				"Channel {} rejecting stale funding contribution: it was built against a splice attempt that is no longer pending; build a new contribution from a fresh FundingTemplate",
 				self.context.channel_id(),
 			);
 			return Err(QuiescentError::FailSplice(

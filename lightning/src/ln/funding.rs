@@ -264,9 +264,12 @@ impl FundingTemplate {
 		// The prior contribution is committed to a pending splice attempt, so it and anything
 		// reusing or amending it inherit that attempt's inputs and outputs rather than reserving
 		// their own. Have it carry them as its record, which those contributions inherit as well.
-		let prior_contribution = prior_contribution.map(|contribution| {
+		let prior_contribution = prior_contribution.map(|mut contribution| {
 			let pending_components = PendingFundingComponents::from_contribution(&contribution);
-			contribution.with_pending_components(pending_components)
+			contribution = contribution.with_pending_components(pending_components);
+			contribution.originating_funding_outpoint =
+				shared_input.as_ref().map(|shared_input| shared_input.outpoint).unwrap_or_default();
+			contribution
 		});
 		Self { shared_input, min_rbf_feerate, prior_contribution, spliceable_balance }
 	}
@@ -649,10 +652,10 @@ impl_ser_tlv_based_enum!(FundingInputMode,
 ///
 /// A record can go stale while the contribution is outside the channel: the attempt it was
 /// inherited from may be resolved before the contribution is submitted. Submission therefore
-/// rejects a contribution recording parts no longer committed to a live splice attempt (see
-/// [`FundingContribution::is_stale`]), so a record held in channel state always refers to live
-/// attempts, which are only resolved all at once when a candidate is promoted or the channel is
-/// closed.
+/// rejects a contribution recording parts we no longer contribute to a live splice attempt, or
+/// bound to a funding outpoint no live attempt spends (see [`FundingContribution::is_stale`]),
+/// so a record held in channel state always refers to live attempts, which are only resolved all
+/// at once when a candidate is promoted or the channel is closed.
 ///
 /// To that end, inherited parts a contribution gave up while building (an input or output removed
 /// from the template's request, or a change output removed to cover a higher feerate) stay
@@ -763,12 +766,20 @@ pub struct FundingContribution {
 	/// any, and so are excluded from the funding reported as discarded when this contribution
 	/// fails.
 	pending_components: Option<PendingFundingComponents>,
+
+	/// The funding outpoint the splice attempt this contribution was built against spends.
+	///
+	/// Contributions persisted before this field existed decode as bound to the zero outpoint,
+	/// which no attempt spends, and so are rejected as stale at submission.
+	originating_funding_outpoint: OutPoint,
 }
 
 // `pending_components` describes which reservations the contribution owns rather than the
 // contribution's contents, and is rewritten when a template seeds a new build from a prior
-// contribution, so it is excluded from equality and hashing: a contribution obtained from an event
-// or inspected in channel state compares equal to the one that was submitted.
+// contribution, and `originating_funding_outpoint` names the attempt the contribution was built
+// against rather than anything it holds, so both are excluded from equality and hashing: a
+// contribution obtained from an event or inspected in channel state compares equal to the one that
+// was submitted.
 impl PartialEq for FundingContribution {
 	fn eq(&self, other: &Self) -> bool {
 		let Self {
@@ -781,6 +792,7 @@ impl PartialEq for FundingContribution {
 			is_splice,
 			input_mode,
 			pending_components: _,
+			originating_funding_outpoint: _,
 		} = self;
 		*estimated_fee == other.estimated_fee
 			&& *inputs == other.inputs
@@ -807,6 +819,7 @@ impl core::hash::Hash for FundingContribution {
 			is_splice,
 			input_mode,
 			pending_components: _,
+			originating_funding_outpoint: _,
 		} = self;
 		estimated_fee.hash(state);
 		inputs.hash(state);
@@ -829,6 +842,7 @@ impl_ser_tlv_based!(FundingContribution, {
 	(13, is_splice, required),
 	(15, input_mode, option),
 	(17, pending_components, option),
+	(19, originating_funding_outpoint, (default_value, OutPoint::default())),
 });
 
 /// Removes from `inputs` and `outputs` any that overlap with `existing_inputs`/`existing_outputs`.
@@ -866,28 +880,49 @@ impl FundingContribution {
 		self
 	}
 
-	/// Whether the record of inherited inputs and outputs names anything no longer among the
-	/// inputs and output scripts committed to the channel's live splice attempts. A recorded part
-	/// missing from those means the attempt it was inherited from has since been resolved --
+	/// Whether the record of inherited inputs and outputs names anything we no longer contribute
+	/// to the channel's live splice attempts, or the contribution is bound to a funding outpoint
+	/// no live attempt spends. A recorded part missing from those, or a bound outpoint no attempt
+	/// spends, means the attempt the contribution was built against has since been resolved --
 	/// failed, releasing its funding, or locked, spending it. The contribution was built against
 	/// splice state that no longer exists, so its accounting of what a failure should release
 	/// cannot be trusted, and a new contribution should be built from a fresh [`FundingTemplate`].
 	///
-	/// A contribution without a record inherited nothing and so is never stale.
+	/// The binding is checked whether or not the contribution records anything inherited: even a
+	/// fresh splice-out is built against the funding outpoint a live attempt spends.
 	pub(super) fn is_stale(
-		&self, committed_inputs: &[OutPoint], committed_output_scripts: &[&bitcoin::Script],
+		&self, funding_outpoint: OutPoint, committed_inputs: &[OutPoint],
+		committed_output_scripts: &[&bitcoin::Script],
+	) -> bool {
+		self.originating_funding_outpoint != funding_outpoint
+			|| self.pending_components.as_ref().is_some_and(|record| {
+				record.inputs().any(|input| !committed_inputs.contains(&input))
+					|| record
+						.output_scripts()
+						.any(|script| !committed_output_scripts.contains(&script))
+			})
+	}
+
+	/// Whether any part recorded as committed to another splice attempt (see
+	/// [`PendingFundingComponents`]) is among the given input outpoints or output scripts.
+	pub(super) fn records_any_committed_part(
+		&self, inputs: &[OutPoint], output_scripts: &[&bitcoin::Script],
 	) -> bool {
 		self.pending_components.as_ref().is_some_and(|record| {
-			record.inputs().any(|input| !committed_inputs.contains(&input))
-				|| record.output_scripts().any(|script| !committed_output_scripts.contains(&script))
+			record.inputs().any(|input| inputs.contains(&input))
+				|| record.output_scripts().any(|script| output_scripts.contains(&script))
 		})
 	}
 
 	/// Clears the record of what is committed to another splice attempt, once every attempt this
 	/// contribution could have inherited from is gone without using any of its inputs and outputs:
 	/// the contribution then owns all of its reservations, and a failure releases them all.
-	pub(super) fn clear_pending_components(&mut self) {
+	///
+	/// The contribution is also bound to `funding_outpoint`, the funding outpoint the attempt that
+	/// just locked in spends, which the contribution is about to run against as a fresh splice.
+	pub(super) fn clear_pending_components(&mut self, funding_outpoint: OutPoint) {
 		self.pending_components = None;
+		self.originating_funding_outpoint = funding_outpoint;
 	}
 
 	#[cfg(test)]
@@ -1560,6 +1595,11 @@ impl<State> FundingBuilderInner<State> {
 				// Without a prior contribution to inherit from, nothing here is committed to
 				// another splice attempt.
 				pending_components: None,
+				originating_funding_outpoint: self
+					.shared_input
+					.as_ref()
+					.map(|shared_input| shared_input.outpoint)
+					.unwrap_or_default(),
 			};
 			let net_value = contribution.net_value();
 			if net_value.is_negative() {
@@ -2036,6 +2076,11 @@ impl<W: CoinSelectionSource + MaybeSend> AsyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			originating_funding_outpoint: inner
+				.shared_input
+				.as_ref()
+				.map(|shared_input| shared_input.outpoint)
+				.unwrap_or_default(),
 		});
 	}
 }
@@ -2149,6 +2194,11 @@ impl<W: CoinSelectionSourceSync> SyncFundingBuilder<W> {
 			pending_components: inner.prior_contribution.as_ref().and_then(|prior_contribution| {
 				PendingFundingComponents::from_explicit_outputs(prior_contribution).into_option()
 			}),
+			originating_funding_outpoint: inner
+				.shared_input
+				.as_ref()
+				.map(|shared_input| shared_input.outpoint)
+				.unwrap_or_default(),
 		});
 	}
 }
@@ -2161,11 +2211,13 @@ mod tests {
 		SyncCoinSelectionSource, SyncFundingBuilder,
 	};
 	use crate::chain::ClaimId;
-	use crate::util::ser::{Readable, Writeable};
+	use crate::util::ser::{BigSize, Readable, Writeable};
 	use crate::util::wallet_utils::{CoinSelection, CoinSelectionSourceSync, ConfirmedUtxo, Input};
 	use bitcoin::hashes::Hash;
-	use bitcoin::transaction::{Transaction, TxOut, Version};
-	use bitcoin::{Amount, FeeRate, Psbt, ScriptBuf, SignedAmount, WPubkeyHash, WScriptHash};
+	use bitcoin::transaction::{Transaction, TxOut, Txid, Version};
+	use bitcoin::{
+		Amount, FeeRate, OutPoint, Psbt, ScriptBuf, SignedAmount, WPubkeyHash, WScriptHash,
+	};
 
 	#[test]
 	#[rustfmt::skip]
@@ -2399,6 +2451,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let delta = Amount::from_sat(change.value.to_sat() - dust_limit.to_sat() + 1);
@@ -2751,6 +2804,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let contribution = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2809,6 +2863,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let builder = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2861,6 +2916,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let contribution = FundingTemplate::new(None, None, Some(prior), Amount::MAX_MONEY)
@@ -2890,6 +2946,7 @@ mod tests {
 			is_splice: false,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = FundingTemplate::new(None, None, Some(prior), Amount::ZERO)
@@ -2927,6 +2984,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let holder_balance = target_fee
@@ -2966,6 +3024,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let holder_balance = target_fee.checked_sub(net_value_without_fee).unwrap();
@@ -3202,6 +3261,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let net_value_before = contribution.net_value();
@@ -3241,6 +3301,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3283,6 +3344,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let net_value_before = contribution.net_value();
@@ -3320,6 +3382,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3347,6 +3410,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let contribution =
@@ -3378,6 +3442,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// Balance of 55,000 sats can't cover outputs (50,000) + target_fee at 50k sat/kwu.
@@ -3409,6 +3474,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// For splice-in with change that stays above dust, the surplus is absorbed by the change
@@ -3444,6 +3510,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let net_at_feerate = contribution
@@ -3482,6 +3549,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let net_before = contribution.net_value();
@@ -3517,6 +3585,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result =
@@ -3547,6 +3616,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3580,6 +3650,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3616,6 +3687,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3660,6 +3732,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3694,6 +3767,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3734,6 +3808,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(target_feerate, Amount::MAX_MONEY);
@@ -3772,6 +3847,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// target == min feerate, so FeeRateTooLow check passes.
@@ -3801,6 +3877,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let result = contribution.for_acceptor_at_feerate(feerate, Amount::MAX_MONEY);
@@ -3827,6 +3904,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// Balance of 40,000 sats is less than outputs (50,000) + target_fee.
@@ -3855,6 +3933,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// Balance of 100,000 sats is more than outputs (50,000) + target_fee.
@@ -3887,6 +3966,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// Balance of 40,000 sats is less than outputs (50,000) + target_fee.
@@ -3918,6 +3998,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let acceptor = contribution
@@ -3957,6 +4038,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// max_feerate (2020) < min_rbf_feerate (2025).
@@ -3992,6 +4074,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template =
@@ -4024,6 +4107,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template =
@@ -4051,6 +4135,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template =
@@ -4082,6 +4167,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template =
@@ -4129,6 +4215,14 @@ mod tests {
 		}
 	}
 
+	fn spent_outpoint() -> OutPoint {
+		OutPoint { txid: Txid::from_byte_array([42; 32]), vout: 0 }
+	}
+
+	fn other_outpoint() -> OutPoint {
+		OutPoint { txid: Txid::from_byte_array([43; 32]), vout: 0 }
+	}
+
 	#[test]
 	fn test_rbf_unadjusted_splice_out_runs_coin_selection() {
 		// When the prior contribution's feerate is below the minimum RBF feerate and no
@@ -4148,6 +4242,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template = FundingTemplate::new(
@@ -4192,6 +4287,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template = FundingTemplate::new(
@@ -4237,6 +4333,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 		let prior_value_added = prior.value_added();
 
@@ -4281,6 +4378,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 		let prior_value_added = prior.value_added();
 
@@ -4332,6 +4430,7 @@ mod tests {
 			is_splice: true,
 			input_mode: None,
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let template = FundingTemplate::new(
@@ -4381,6 +4480,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::ManuallySelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		let new_input = funding_input_sats(50_000);
@@ -4457,6 +4557,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: spent_outpoint(),
 		}
 	}
 
@@ -4587,6 +4688,42 @@ mod tests {
 	}
 
 	#[test]
+	fn funding_outpoint_binding_preserved_by_serialization() {
+		// The binding to the funding outpoint of the attempt a contribution was built against
+		// survives a serialization round trip, as a contribution is persisted along with the
+		// channel state or event holding it. A record persisted before the binding existed
+		// decodes bound to the zero outpoint rather than failing, so a node loading its state
+		// is not taken down by it.
+		let contribution = pending_round_contribution();
+		let encoded = contribution.encode();
+
+		let read = FundingContribution::read(&mut &encoded[..]).unwrap();
+		assert_eq!(read.originating_funding_outpoint, spent_outpoint());
+		assert_eq!(read, contribution);
+
+		let mut record_bytes = Vec::with_capacity(encoded.len());
+		let mut rest = &encoded[..];
+		let total_len: BigSize = Readable::read(&mut rest).unwrap();
+		let mut rest = &rest[..total_len.0 as usize];
+		while !rest.is_empty() {
+			let record = rest;
+			let tlv_type: BigSize = Readable::read(&mut rest).unwrap();
+			let tlv_len: BigSize = Readable::read(&mut rest).unwrap();
+			rest = &rest[tlv_len.0 as usize..];
+			if tlv_type.0 == 19 {
+				break;
+			}
+			record_bytes.extend_from_slice(&record[..record.len() - rest.len()]);
+		}
+		let mut unbound = BigSize(record_bytes.len() as u64).encode();
+		unbound.extend_from_slice(&record_bytes);
+
+		let read = FundingContribution::read(&mut &unbound[..]).unwrap();
+		assert_eq!(read.originating_funding_outpoint, OutPoint::default());
+		assert_eq!(read, contribution);
+	}
+
+	#[test]
 	fn to_unique_contributions_excludes_pending_components() {
 		let feerate = FeeRate::from_sat_per_kwu(2000);
 		let committed_input = funding_input_sats(30_000);
@@ -4619,6 +4756,7 @@ mod tests {
 			is_splice: true,
 			input_mode: Some(FundingInputMode::CoinSelected),
 			pending_components: Default::default(),
+			originating_funding_outpoint: OutPoint::default(),
 		};
 
 		// With nothing recorded as pending, everything is unique to the contribution.
@@ -4663,22 +4801,69 @@ mod tests {
 		let committed_input = contribution.inputs[0].outpoint();
 		let committed_script = contribution.change_output.as_ref().unwrap().script_pubkey.clone();
 
-		// Without a record, nothing was inherited, so the contribution is never stale, whatever
-		// the live attempts have committed to.
+		// Without a record, nothing was inherited, so staleness rests on the binding alone,
+		// which matches the attempt the contribution was built against here.
 		assert!(contribution.pending_components().is_none());
-		assert!(!contribution.is_stale(&[], &[]));
-		assert!(!contribution.is_stale(&[committed_input], &[committed_script.as_script()]));
+		assert!(!contribution.is_stale(spent_outpoint(), &[], &[]));
+		assert!(contribution.is_stale(other_outpoint(), &[], &[]));
+		assert!(!contribution.is_stale(
+			spent_outpoint(),
+			&[committed_input],
+			&[committed_script.as_script()]
+		));
 
 		// A record whose entries all remain committed is accurate.
 		let recorded = contribution.with_pending_components(PendingFundingComponents::new(
 			vec![committed_input],
 			vec![committed_script.clone()],
 		));
-		assert!(!recorded.is_stale(&[committed_input], &[committed_script.as_script()]));
+		assert!(!recorded.is_stale(
+			spent_outpoint(),
+			&[committed_input],
+			&[committed_script.as_script()]
+		));
 
 		// A record naming an input or output script no longer committed anywhere is stale.
-		assert!(recorded.is_stale(&[], &[committed_script.as_script()]));
-		assert!(recorded.is_stale(&[committed_input], &[]));
+		assert!(recorded.is_stale(spent_outpoint(), &[], &[committed_script.as_script()]));
+		assert!(recorded.is_stale(spent_outpoint(), &[committed_input], &[]));
+	}
+
+	#[test]
+	fn is_stale_when_bound_to_a_resolved_funding_outpoint() {
+		// A contribution bound to the funding outpoint of the attempt it was built against is
+		// stale once no live attempt spends that outpoint, even if a later attempt now commits to
+		// the same inputs and output scripts. Scripts in particular are public and can be copied
+		// into a peer's contribution, so freshness cannot rest on component identities alone.
+		let withdrawal = TxOut {
+			value: Amount::from_sat(777),
+			script_pubkey: ScriptBuf::new_p2wsh(&WScriptHash::all_zeros()),
+		};
+		let contribution = pending_round_contribution_with_outputs(vec![withdrawal]);
+		let committed_input = contribution.inputs[0].outpoint();
+		let committed_script = contribution.change_output.as_ref().unwrap().script_pubkey.clone();
+		let mut recorded = contribution.clone().with_pending_components(
+			PendingFundingComponents::new(vec![committed_input], vec![committed_script.clone()]),
+		);
+		recorded.originating_funding_outpoint = spent_outpoint();
+
+		assert!(!recorded.is_stale(
+			spent_outpoint(),
+			&[committed_input],
+			&[committed_script.as_script()]
+		));
+		assert!(recorded.is_stale(
+			other_outpoint(),
+			&[committed_input],
+			&[committed_script.as_script()]
+		));
+
+		// Without a record, nothing was inherited, but the binding is still checked: the
+		// contribution was built against the attempt that spent it.
+		let mut unrecorded = contribution;
+		unrecorded.originating_funding_outpoint = spent_outpoint();
+		assert!(unrecorded.pending_components().is_none());
+		assert!(!unrecorded.is_stale(spent_outpoint(), &[], &[]));
+		assert!(unrecorded.is_stale(other_outpoint(), &[], &[]));
 	}
 
 	#[test]
