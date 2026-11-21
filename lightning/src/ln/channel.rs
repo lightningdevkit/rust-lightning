@@ -8108,25 +8108,33 @@ where
 			// `claim_htlc_while_disconnected_dropping_mon_update` and must match exactly -
 			// `claim_htlc_while_disconnected_dropping_mon_update` would not work correctly if we
 			// do not not get into this branch.
-			for pending_update in self.context.holding_cell_htlc_updates.iter() {
+			for pending_update in self.context.holding_cell_htlc_updates.iter_mut() {
 				match pending_update {
-					&HTLCUpdateAwaitingACK::ClaimHTLC { htlc_id, .. } => {
+					&mut HTLCUpdateAwaitingACK::ClaimHTLC { htlc_id, .. } => {
 						if htlc_id_arg == htlc_id {
 							// Make sure we don't leave latest_monitor_update_id incremented here:
 							self.context.latest_monitor_update_id -= 1;
 							return UpdateFulfillFetch::DuplicateClaim {};
 						}
 					},
-					&HTLCUpdateAwaitingACK::FailHTLC { htlc_id, .. }
-					| &HTLCUpdateAwaitingACK::FailMalformedHTLC { htlc_id, .. } => {
+					&mut HTLCUpdateAwaitingACK::FailHTLC { htlc_id, .. }
+					| &mut HTLCUpdateAwaitingACK::FailMalformedHTLC { htlc_id, .. } => {
 						if htlc_id_arg == htlc_id {
-							log_warn!(logger, "Have preimage and want to fulfill HTLC with pending failure against channel {}", &self.context.channel_id());
-							// TODO: We may actually be able to switch to a fulfill here, though its
-							// rare enough it may not be worth the complexity burden.
+							// We queued a failure of this HTLC (e.g. because the downstream channel
+							// was on chain and the HTLC was about to expire) but have since learned
+							// the preimage. The failure hasn't been sent to the counterparty yet, so
+							// rather than giving up the funds we simply replace the failure with a
+							// claim here.
 							debug_assert!(
 								false,
 								"Tried to fulfill an HTLC that was already failed"
 							);
+							*pending_update = HTLCUpdateAwaitingACK::ClaimHTLC {
+								payment_preimage: payment_preimage_arg,
+								htlc_id: htlc_id_arg,
+								attribution_data,
+							};
+							log_warn!(logger, "Have preimage and want to fulfill HTLC {} with pending failure against channel {}, replacing the failure with a claim", htlc_id_arg, &self.context.channel_id());
 							return UpdateFulfillFetch::NewClaim {
 								monitor_update,
 								htlc_value_msat,
