@@ -1328,7 +1328,7 @@ impl PaymentParameters {
 	pub fn from_bolt11_invoice(invoice: &Bolt11Invoice) -> Self {
 		let mut payment_params = Self::from_node_id(
 			invoice.get_payee_pub_key(),
-			invoice.min_final_cltv_expiry_delta() as u32,
+			u32::try_from(invoice.min_final_cltv_expiry_delta()).unwrap_or(u32::MAX),
 		)
 		.with_route_hints(invoice.route_hints())
 		.unwrap();
