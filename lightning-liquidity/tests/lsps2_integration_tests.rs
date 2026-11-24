@@ -8,7 +8,7 @@ use common::{
 	LSPSNodesWithPayer, LiquidityNode,
 };
 
-use lightning::events::{ClosureReason, Event, HTLCHandlingFailureType};
+use lightning::events::{ClosureReason, Event, HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::get_event_msg;
 use lightning::ln::channelmanager::{
 	OptionalBolt11PaymentParams, PaymentId, TrustedChannelFeatures,
@@ -3144,7 +3144,9 @@ fn client_trusts_lsp_end_to_end_test() {
 		} => {
 			assert_eq!(prev_htlcs[0].node_id, Some(payer_node_id));
 			assert_eq!(next_htlcs[0].node_id, Some(client_node_id));
-			service_handler.payment_forwarded(channel_id, skimmed_fee_msat.unwrap_or(0)).unwrap();
+			service_handler
+				.payment_forwarded(channel_id, skimmed_fee_msat.unwrap_or(0), prev_htlcs)
+				.unwrap();
 			Some(total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap())
 		},
 		_ => panic!("Expected PaymentForwarded event, got: {:?}", service_events[0]),
@@ -3603,27 +3605,32 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 	assert_eq!(num_fulfills, 2);
 
 	// Each part is reported as forwarded on its own, carrying only its share of the fee.
-	let skims: Vec<u64> = service_node
+	let forwards: Vec<(u64, Vec<InboundHTLCLocator>)> = service_node
 		.inner
 		.node
 		.get_and_clear_pending_events()
 		.into_iter()
 		.filter_map(|ev| match ev {
-			Event::PaymentForwarded { skimmed_fee_msat, .. } => Some(skimmed_fee_msat.unwrap()),
+			Event::PaymentForwarded { skimmed_fee_msat, prev_htlcs, .. } => {
+				Some((skimmed_fee_msat.unwrap(), prev_htlcs))
+			},
 			_ => None,
 		})
 		.collect();
-	assert_eq!(skims.len(), 2, "Expected one PaymentForwarded event per part");
-	assert!(skims.iter().all(|skim| *skim < fee_base_msat));
-	assert_eq!(skims.iter().sum::<u64>(), fee_base_msat);
+	assert_eq!(forwards.len(), 2, "Expected one PaymentForwarded event per part");
+	assert!(forwards.iter().all(|(skim, _)| *skim < fee_base_msat));
+	assert_eq!(forwards.iter().map(|(skim, _)| *skim).sum::<u64>(), fee_base_msat);
 
 	let was_broadcast = || {
 		let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 		broadcasted.iter().any(|tx| tx.compute_txid() == funding_tx.compute_txid())
 	};
-	service_handler.payment_forwarded(channel_id, skims[0]).unwrap();
-	assert!(!was_broadcast(), "Part of the opening fee must not count as all of it");
-	service_handler.payment_forwarded(channel_id, skims[1]).unwrap();
+	// However often a part is reported, it only counts towards the fee once.
+	for _ in 0..(fee_base_msat / forwards[0].0 + 1) {
+		service_handler.payment_forwarded(channel_id, forwards[0].0, &forwards[0].1).unwrap();
+		assert!(!was_broadcast(), "Part of the opening fee must not count as all of it");
+	}
+	service_handler.payment_forwarded(channel_id, forwards[1].0, &forwards[1].1).unwrap();
 	assert!(was_broadcast(), "The opening fee was collected in full across both parts");
 
 	service_node.inner.node.get_and_clear_pending_msg_events();
@@ -4186,11 +4193,13 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 
 	// Service now has PaymentForwarded. Record in JIT state but still not safe to broadcast.
 	let events = service_node.node.get_and_clear_pending_events();
-	let skimmed = match events[0].clone() {
-		Event::PaymentForwarded { skimmed_fee_msat, .. } => skimmed_fee_msat.unwrap_or(0),
+	let (skimmed, prev_htlcs) = match events[0].clone() {
+		Event::PaymentForwarded { skimmed_fee_msat, prev_htlcs, .. } => {
+			(skimmed_fee_msat.unwrap_or(0), prev_htlcs)
+		},
 		other => panic!("Expected PaymentForwarded, got {:?}", other),
 	};
-	service_handler.payment_forwarded(channel_id, skimmed).unwrap();
+	service_handler.payment_forwarded(channel_id, skimmed, &prev_htlcs).unwrap();
 
 	// Force-close the service->client channel
 	service_node
@@ -4739,7 +4748,7 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 	assert!(service_node.liquidity_manager.get_and_clear_pending_events().is_empty());
 
 	let partial_skim_msat = fee_base_msat - 1; // less than promised fee
-	service_handler.payment_forwarded(channel_id, partial_skim_msat).unwrap();
+	service_handler.payment_forwarded(channel_id, partial_skim_msat, &[]).unwrap();
 
 	let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 	assert!(broadcasted.is_empty(), "There should be no broadcasted txs yet");
@@ -4965,15 +4974,17 @@ fn client_trusts_lsp_broadcasts_despite_unforwardable_held_htlc() {
 
 	let service_events = service_node.node.get_and_clear_pending_events();
 	assert_eq!(service_events.len(), 1);
-	let (skimmed_fee_msat, total_fee_msat) = match &service_events[0] {
-		Event::PaymentForwarded { skimmed_fee_msat, total_fee_earned_msat, .. } => {
-			(skimmed_fee_msat.unwrap(), total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap())
-		},
+	let (skimmed_fee_msat, total_fee_msat, prev_htlcs) = match &service_events[0] {
+		Event::PaymentForwarded { skimmed_fee_msat, total_fee_earned_msat, prev_htlcs, .. } => (
+			skimmed_fee_msat.unwrap(),
+			total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap(),
+			prev_htlcs,
+		),
 		other => panic!("Expected PaymentForwarded event, got: {:?}", other),
 	};
 
 	// Forwarding the held HTLC fails, which is reported back to us...
-	match service_handler.payment_forwarded(channel_id, skimmed_fee_msat) {
+	match service_handler.payment_forwarded(channel_id, skimmed_fee_msat, prev_htlcs) {
 		Err(APIError::APIMisuseError { err }) => {
 			assert!(err.contains("not found"), "unexpected error: {}", err)
 		},

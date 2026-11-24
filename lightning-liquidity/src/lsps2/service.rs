@@ -41,7 +41,7 @@ use crate::sync::{Arc, Mutex, MutexGuard, RwLock};
 use crate::utils::async_poll::dummy_waker;
 
 use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
-use lightning::events::HTLCHandlingFailureType;
+use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::ln::channelmanager::{AChannelManager, InterceptId};
 use lightning::ln::msgs::{ErrorAction, LightningError};
 use lightning::ln::types::ChannelId;
@@ -476,7 +476,7 @@ impl OutboundJITChannelState {
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<Option<ForwardHTLCsAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingPaymentForward {
@@ -485,6 +485,9 @@ impl OutboundJITChannelState {
 				opening_fee_msat,
 				collected_fee_msat,
 			} => {
+				if !payment_queue.try_credit_forward(skimmed_fee_msat, prev_htlcs) {
+					return Ok(None);
+				}
 				// The fee is skimmed across all parts of the payment, each of which is reported
 				// as forwarded on its own.
 				let collected_fee_msat = collected_fee_msat.saturating_add(skimmed_fee_msat);
@@ -590,9 +593,9 @@ impl OutboundJITChannel {
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<Option<ForwardHTLCsAction>, LightningError> {
-		let action = self.state.payment_forwarded(skimmed_fee_msat)?;
+		let action = self.state.payment_forwarded(skimmed_fee_msat, prev_htlcs)?;
 		Ok(action)
 	}
 
@@ -1322,13 +1325,18 @@ where
 	/// flow, once the fee has been fully paid, the channel's funding transaction will be
 	/// broadcasted.
 	///
+	/// `prev_htlcs` is used to recognize events that report a forward that was already accounted
+	/// for, e.g., as they are replayed, so it is safe to call this repeatedly for the same event.
+	/// Events serialized by LDK versions prior to 0.3 don't provide HTLC IDs, so the fees skimmed
+	/// from the forwards they report aren't counted towards the opening fee.
+	///
 	/// Note that `next_channel_id` and `skimmed_fee_msat` are required to be provided.
 	/// Therefore, the corresponding [`Event::PaymentForwarded`] events need to be generated and
 	/// serialized by LDK versions greater or equal to 0.0.122.
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub async fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<(), APIError> {
 		let mut should_persist = None;
 		let mut forward_err = None;
@@ -1347,7 +1355,7 @@ where
 						if let Some(jit_channel) =
 							peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 						{
-							match jit_channel.payment_forwarded(skimmed_fee_msat) {
+							match jit_channel.payment_forwarded(skimmed_fee_msat, prev_htlcs) {
 								Ok(Some(ForwardHTLCsAction(channel_id, htlcs))) => {
 									// The fee is paid, so a failed forward must not block finalizing.
 									for htlc in htlcs {
@@ -2534,9 +2542,10 @@ where
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<(), APIError> {
-		let mut fut = pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee_msat));
+		let mut fut =
+			pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee_msat, prev_htlcs));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
@@ -2663,6 +2672,33 @@ mod tests {
 	use lightning::util::ser::{Readable, Writeable};
 
 	const MAX_VALUE_MSAT: u64 = 21_000_000_0000_0000_000;
+
+	fn inbound_htlc(htlc_id: u64) -> InboundHTLCLocator {
+		InboundHTLCLocator {
+			channel_id: ChannelId([30; 32]),
+			htlc_id: Some(htlc_id),
+			amount_msat: None,
+			user_channel_id: None,
+			node_id: None,
+		}
+	}
+
+	fn pending_payment_forward_state() -> OutboundJITChannelState {
+		OutboundJITChannelState::PendingPaymentForward {
+			payment_queue: PaymentQueue::new(),
+			opening_fee_msat: 100,
+			channel_id: ChannelId([200; 32]),
+			collected_fee_msat: 0,
+		}
+	}
+
+	fn replacement_htlc() -> InterceptedHTLC {
+		InterceptedHTLC {
+			intercept_id: InterceptId([9; 32]),
+			expected_outbound_amount_msat: 1_000,
+			payment_hash: PaymentHash([101; 32]),
+		}
+	}
 
 	#[test]
 	fn rand_test_calculate_amount_to_forward() {
@@ -2909,7 +2945,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(100000000000).unwrap();
+			let action = state.payment_forwarded(100000000000, &[inbound_htlc(0)]).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -3044,7 +3080,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(10000000000).unwrap();
+			let action = state.payment_forwarded(10000000000, &[inbound_htlc(0)]).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -3278,14 +3314,14 @@ mod tests {
 		);
 
 		// Forward a payment that is not enough to cover the fees
-		let _ = jit_channel.payment_forwarded(min_fee_msat - 1).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee_msat - 1, &[inbound_htlc(0)]).unwrap();
 
 		assert!(
 			!jit_channel.should_broadcast_funding_transaction(),
 			"Should not broadcast before all the fees are collected"
 		);
 
-		let _ = jit_channel.payment_forwarded(min_fee_msat).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee_msat, &[inbound_htlc(1)]).unwrap();
 
 		let broadcast_allowed = jit_channel.should_broadcast_funding_transaction();
 
@@ -3401,13 +3437,13 @@ mod tests {
 		});
 		jit_channel.set_funding_tx_broadcast_safe(true);
 
-		assert!(jit_channel.payment_forwarded(skims[0]).unwrap().is_none());
+		assert!(jit_channel.payment_forwarded(skims[0], &[inbound_htlc(0)]).unwrap().is_none());
 		assert!(
 			!jit_channel.should_broadcast_funding_transaction(),
 			"Part of the opening fee must not count as all of it"
 		);
 
-		match jit_channel.payment_forwarded(skims[1]).unwrap() {
+		match jit_channel.payment_forwarded(skims[1], &[inbound_htlc(1)]).unwrap() {
 			Some(ForwardHTLCsAction(forwarded_channel_id, htlcs)) => {
 				assert_eq!(forwarded_channel_id, channel_id);
 				assert_eq!(htlcs, vec![queued]);
@@ -3540,5 +3576,82 @@ mod tests {
 			},
 			other => panic!("Expected the completed payment to forward, got {:?}", other),
 		}
+	}
+
+	#[test]
+	fn test_repeated_forward_is_credited_once() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(
+			matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }),
+			"A repeated forward must not be credited twice, got {:?}",
+			state
+		);
+
+		// The credited forwards are still known after a restart.
+		let mut state: OutboundJITChannelState = Readable::read(&mut &state.encode()[..]).unwrap();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }));
+
+		// The same HTLC ID in another channel is a different forward.
+		let other_channel_htlc =
+			InboundHTLCLocator { channel_id: ChannelId([31; 32]), ..inbound_htlc(0) };
+		assert!(state.payment_forwarded(50, &[other_channel_htlc]).unwrap().is_some());
+		assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
+	}
+
+	#[test]
+	fn test_forward_with_several_inbound_htlcs_is_credited_once() {
+		// A trampoline forward may have several inbound HTLCs.
+		let trampoline_htlcs = [inbound_htlc(0), inbound_htlc(1)];
+		let reordered_htlcs = [inbound_htlc(1), inbound_htlc(0)];
+		for repeated_htlcs in [&trampoline_htlcs, &reordered_htlcs] {
+			let mut state = pending_payment_forward_state();
+			assert!(state.payment_forwarded(50, &trampoline_htlcs).unwrap().is_none());
+			assert!(
+				state.payment_forwarded(50, repeated_htlcs).unwrap().is_none(),
+				"Reports of the same inbound HTLCs must be credited once"
+			);
+			assert!(state.payment_forwarded(50, &[inbound_htlc(2)]).unwrap().is_some());
+		}
+	}
+
+	#[test]
+	fn test_repeated_forward_is_credited_once_across_replacement_payment() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state.htlc_handling_failed(&None).unwrap().is_none());
+		assert!(matches!(state, OutboundJITChannelState::PendingPayment { .. }));
+
+		let mut state: OutboundJITChannelState = Readable::read(&mut &state.encode()[..]).unwrap();
+		assert!(matches!(
+			state.htlc_intercepted(&test_opening_fee_params(), &None, replacement_htlc()),
+			Ok(Some(HTLCInterceptedAction::ForwardPayment(..)))
+		));
+
+		for _ in 0..2 {
+			assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+			assert!(
+				matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }),
+				"A forward of the failed payment must not be credited again, got {:?}",
+				state
+			);
+		}
+		assert!(
+			state.payment_forwarded(50, &[inbound_htlc(1)]).unwrap().is_none(),
+			"Part of the replacement's fee must not count as all of it"
+		);
+		assert!(state.payment_forwarded(50, &[inbound_htlc(2)]).unwrap().is_some());
+	}
+
+	#[test]
+	fn test_report_without_skimmed_fee_does_not_mask_fee() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(0, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(
+			state.payment_forwarded(100, &[inbound_htlc(0)]).unwrap().is_some(),
+			"The fee must be credited once it is reported"
+		);
 	}
 }
