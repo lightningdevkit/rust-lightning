@@ -69,8 +69,7 @@ use crate::util::byte_utils;
 use crate::util::logger::{Logger, WithContext};
 use crate::util::persist::MonitorName;
 use crate::util::ser::{
-	MaybeReadable, Readable, ReadableArgs, RequiredWrapper, UpgradableRequired, Writeable, Writer,
-	U48,
+	MaybeReadable, Readable, ReadableArgs, RequiredWrapper, Writeable, Writer, U48,
 };
 
 #[allow(unused_imports)]
@@ -622,37 +621,13 @@ enum OnchainEvent {
 	AlternativeFundingConfirmation {},
 }
 
-impl Writeable for OnchainEventEntry {
-	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
-		write_tlv_fields!(writer, {
-			(0, self.txid, required),
-			(1, self.transaction, option),
-			(2, self.height, required),
-			(3, self.block_hash, option),
-			(4, self.event, required),
-		});
-		Ok(())
-	}
-}
-
-impl MaybeReadable for OnchainEventEntry {
-	#[rustfmt::skip]
-	fn read<R: io::Read>(reader: &mut R) -> Result<Option<Self>, DecodeError> {
-		let mut txid = Txid::all_zeros();
-		let mut transaction = None;
-		let mut block_hash = None;
-		let mut height = 0;
-		let mut event = UpgradableRequired(None);
-		read_tlv_fields!(reader, {
-			(0, txid, required),
-			(1, transaction, option),
-			(2, height, required),
-			(3, block_hash, option),
-			(4, event, upgradable_required),
-		});
-		Ok(Some(Self { txid, transaction, height, block_hash, event: _init_tlv_based_struct_field!(event, upgradable_required) }))
-	}
-}
+impl_ser_tlv_based_upgradable!(OnchainEventEntry, {
+	(0, txid, required),
+	(1, transaction, option),
+	(2, height, required),
+	(3, block_hash, option),
+	(4, event, upgradable_required),
+});
 
 impl_writeable_tlv_based_enum_upgradable!(OnchainEvent,
 	(0, HTLCUpdate) => {
