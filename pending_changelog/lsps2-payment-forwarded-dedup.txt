@@ -1,0 +1,9 @@
+# API Updates
+ * `LSPS2ServiceHandler::payment_forwarded` and
+   `LSPS2ServiceHandlerSync::payment_forwarded` now additionally take the
+   `prev_htlcs` provided by `Event::PaymentForwarded`.
+
+# Bug Fixes
+ * The LSPS2 service no longer counts the fee skimmed from a forwarded HTLC
+   towards the channel opening fee more than once if the forward is reported by
+   several `Event::PaymentForwarded`s.
