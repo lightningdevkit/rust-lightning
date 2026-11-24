@@ -25,8 +25,8 @@ use bitcoin::hashes::{Hash, HashEngine};
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct PaymentQueue {
 	payments: Vec<PaymentQueueEntry>,
-	/// The forwards whose skimmed fees have been counted towards the opening fee, including those
-	/// of prior payments, which lets us ignore forwards that are reported more than once.
+	/// The forwards whose skimmed fees count towards the opening fee, including those of payments
+	/// that failed in part.
 	credited_forwards: Vec<CreditedForward>,
 }
 
@@ -104,22 +104,28 @@ impl PaymentQueue {
 		changed
 	}
 
-	/// Records a forward that skimmed `skimmed_fee_msat`. Returns `false` if the forward was
-	/// credited already or can't be identified.
-	pub(crate) fn try_credit_forward(
+	/// Credits the fee skimmed from a forward, unless the forward was credited already or can't be
+	/// identified.
+	pub(crate) fn credit_forward(
 		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
-	) -> bool {
+	) {
 		// The same forward may be reported both with and without the fee that was skimmed from
 		// it, so a report without one must not keep the fee from being credited.
 		if skimmed_fee_msat == 0 {
-			return true;
+			return;
 		}
-		let Some(forward_id) = CreditedForward::forward_id(prev_htlcs) else { return false };
+		let Some(forward_id) = CreditedForward::forward_id(prev_htlcs) else { return };
 		if self.credited_forwards.iter().any(|forward| forward.forward_id == forward_id) {
-			return false;
+			return;
 		}
-		self.credited_forwards.push(CreditedForward { forward_id });
-		true
+		self.credited_forwards.push(CreditedForward { forward_id, skimmed_fee_msat });
+	}
+
+	/// The part of the opening fee that has been collected so far.
+	pub(crate) fn collected_fee_msat(&self) -> u64 {
+		self.credited_forwards
+			.iter()
+			.fold(0, |total, forward| total.saturating_add(forward.skimmed_fee_msat))
 	}
 }
 
@@ -128,11 +134,12 @@ impl_writeable_tlv_based!(PaymentQueue, {
 	(1, credited_forwards, optional_vec),
 });
 
-/// A forward whose skimmed fee has been counted towards the opening fee.
+/// A forward whose skimmed fee counts towards the opening fee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CreditedForward {
 	/// A hash over the inbound HTLCs of the forward, identifying it.
 	forward_id: [u8; 32],
+	skimmed_fee_msat: u64,
 }
 
 impl CreditedForward {
@@ -160,6 +167,7 @@ impl CreditedForward {
 
 impl_writeable_tlv_based!(CreditedForward, {
 	(0, forward_id, required),
+	(2, skimmed_fee_msat, required),
 });
 
 #[derive(Clone, PartialEq, Eq, Debug)]

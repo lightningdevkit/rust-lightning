@@ -7,3 +7,6 @@
  * The LSPS2 service no longer counts the fee skimmed from a forwarded HTLC
    towards the channel opening fee more than once if the forward is reported by
    several `Event::PaymentForwarded`s.
+ * The LSPS2 service only skims the outstanding part of the channel opening fee
+   from a payment replacing one that failed after some of its parts were
+   claimed, and accounts for parts that are claimed after the payment failed.
