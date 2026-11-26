@@ -973,7 +973,8 @@ pub enum ChannelShutdownState {
 	/// Local node has sent a shutdown message for this channel.
 	ShutdownInitiated,
 	/// Shutdown message exchanges have concluded and the channels are in the midst of
-	/// resolving all existing open HTLCs before closing can continue.
+	/// resolving all existing open HTLCs, or waiting for any pending splice to complete,
+	/// before closing can continue.
 	ResolvingHTLCs,
 	/// All HTLCs have been resolved, nodes are currently negotiating channel close onchain fee rates.
 	NegotiatingClosingFee,

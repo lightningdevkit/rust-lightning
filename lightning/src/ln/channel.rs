@@ -11464,7 +11464,15 @@ where
 		self.context.closing_fee_limits.clone().unwrap()
 	}
 
+	/// Returns true if we're ready to commence the closing_signed negotiation phase, i.e. after
+	/// both sides have exchanged a `shutdown` message and all HTLCs have been drained.
+	///
+	/// A pending splice must complete before the channel can be closed cooperatively, as the
+	/// closing transaction has to spend the splice funding output.
 	fn closing_negotiation_ready(&self) -> bool {
+		if self.pending_splice.is_some() {
+			return false;
+		}
 		let is_ready_to_close = match self.context.channel_state {
 			ChannelState::AwaitingChannelReady(flags) => {
 				flags & FundedStateFlags::ALL
@@ -11860,6 +11868,11 @@ where
 			return Err(ChannelError::close(
 				"Remote end sent us a closing_signed while there were still pending HTLCs"
 					.to_owned(),
+			));
+		}
+		if self.pending_splice.is_some() {
+			return Err(ChannelError::close(
+				"Remote end sent us a closing_signed while a splice was still pending".to_owned(),
 			));
 		}
 		if self.context.pending_update_fee.is_some() {
