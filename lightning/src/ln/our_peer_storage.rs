@@ -130,8 +130,7 @@ fn derive_nonce(key: &PeerStorageKey, random_bytes: &[u8]) -> [u8; 12] {
 	let mut hmac = HmacEngine::<Sha256>::new(key_hash.as_byte_array());
 	hmac.input(&random_bytes);
 	let mut nonce = [0u8; 12];
-	// First 4 bytes of the nonce should be 0.
-	nonce[4..].copy_from_slice(&Hmac::from_engine(hmac).to_byte_array()[0..8]);
+	nonce.copy_from_slice(&Hmac::from_engine(hmac).to_byte_array()[0..12]);
 
 	nonce
 }
