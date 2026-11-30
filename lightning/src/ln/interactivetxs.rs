@@ -175,7 +175,7 @@ impl Display for AbortReason {
 			AbortReason::DuplicateSerialId => f.write_str("The `serial_id` already exists"),
 			AbortReason::PrevTxOutInvalid => f.write_str("Invalid previous transaction output"),
 			AbortReason::ExceededMaximumSatsAllowed => {
-				f.write_str("Output amount exceeded total bitcoin supply")
+				f.write_str("Input or output amount exceeded total bitcoin supply")
 			},
 			AbortReason::ExceededNumberOfInputsOrOutputs => {
 				f.write_str("Too many inputs or outputs")
@@ -1046,7 +1046,7 @@ impl NegotiationContext {
 		)
 	}
 
-	fn local_inputs_value(&self) -> u64 {
+	fn total_inputs_value(&self) -> u64 {
 		self.inputs.iter().fold(0u64, |acc, (_, input)| acc.saturating_add(input.value()))
 	}
 
@@ -1143,6 +1143,15 @@ impl NegotiationContext {
 		} else {
 			return Err(AbortReason::MissingPrevTx);
 		};
+
+		// Check that adding this input would not cause the total input value to exceed the total
+		// bitcoin supply.
+		if self.total_inputs_value().saturating_add(input.value()) > TOTAL_BITCOIN_SUPPLY_SATOSHIS {
+			// The receiving node:
+			// - MUST fail the negotiation if:
+			//		- the input value is greater than 2,100,000,000,000,000 (TOTAL_BITCOIN_SUPPLY_SATOSHIS)
+			return Err(AbortReason::ExceededMaximumSatsAllowed);
+		}
 
 		match self.inputs.entry(msg.serial_id) {
 			hash_map::Entry::Occupied(_) => {
