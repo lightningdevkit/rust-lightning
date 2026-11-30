@@ -1181,7 +1181,11 @@ impl ClaimablePayments {
 	/// failed by the caller as they will not be in either [`Self::claimable_payments`] or
 	/// [`Self::pending_claiming_payments`].
 	///
-	/// If `custom_tlvs_known` is true, and a matching payment is found, it will always be moved.
+	/// If the payment's HTLC set is incomplete (e.g. because MPP parts have been failed back
+	/// after their claim deadline or have not yet arrived), the payment is left in
+	/// [`Self::claimable_payments`] untouched and `Err(Vec::new())` is returned. This ensures
+	/// the HTLCs we do have can still be claimed once the payment completes, or otherwise time
+	/// out normally.
 	///
 	/// If no payment is found, `Err(Vec::new())` is returned.
 	#[rustfmt::skip]
@@ -1191,11 +1195,11 @@ impl ClaimablePayments {
 	) -> Result<(Vec<ClaimableHTLC>, ClaimingPayment), Vec<ClaimableHTLC>>
 		where L::Target: Logger, S::Target: NodeSigner,
 	{
-		match self.claimable_payments.remove(&payment_hash) {
-			Some(payment) => {
+		match self.claimable_payments.entry(payment_hash) {
+			hash_map::Entry::Occupied(entry) => {
 				let mut receiver_node_id = node_signer.get_node_id(Recipient::Node)
 					.expect("Failed to get node_id for node recipient");
-				for htlc in payment.htlcs.iter() {
+				for htlc in entry.get().htlcs.iter() {
 					if htlc.prev_hop.phantom_shared_secret.is_some() {
 						let phantom_pubkey = node_signer.get_node_id(Recipient::PhantomNode)
 							.expect("Failed to get node_id for phantom node recipient");
@@ -1204,14 +1208,27 @@ impl ClaimablePayments {
 					}
 				}
 
-				if let Some(RecipientOnionFields { custom_tlvs, .. }) = &payment.onion_fields {
+				if let Some(RecipientOnionFields { custom_tlvs, .. }) = &entry.get().onion_fields {
 					if !custom_tlvs_known && custom_tlvs.iter().any(|(typ, _)| typ % 2 == 0) {
 						log_info!(logger, "Rejecting payment with payment hash {} as we cannot accept payment with unknown even TLVs: {}",
 							&payment_hash, log_iter!(custom_tlvs.iter().map(|(typ, _)| typ).filter(|typ| *typ % 2 == 0)));
-						return Err(payment.htlcs);
+						return Err(entry.remove().htlcs);
 					}
 				}
 
+				let expected_amt_msat =
+					entry.get().htlcs.first().map(|htlc| htlc.total_value_received);
+				let amt_msat_sum: u64 = entry.get().htlcs.iter().map(|htlc| htlc.value).sum();
+				let parts_agree = entry.get().htlcs.iter().all(|htlc| {
+					Some(htlc.total_value_received) == expected_amt_msat
+				});
+				if expected_amt_msat != Some(Some(amt_msat_sum)) || !parts_agree {
+					log_info!(logger, "Refusing to claim an incomplete payment, expected {} msat, had {} available to claim.",
+						expected_amt_msat.map(|amt| amt.unwrap_or(0)).unwrap_or(0), amt_msat_sum);
+					return Err(Vec::new());
+				}
+
+				let payment = entry.remove();
 				let payment_id = payment.inbound_payment_id(inbound_payment_id_secret);
 				let claiming_payment = self.pending_claiming_payments
 					.entry(payment_hash)
@@ -1247,7 +1264,7 @@ impl ClaimablePayments {
 
 				Ok((payment.htlcs, claiming_payment))
 			},
-			None => Err(Vec::new())
+			hash_map::Entry::Vacant(_) => Err(Vec::new())
 		}
 	}
 }
@@ -6935,6 +6952,13 @@ where
 			.and_then(|payment| payment.forward_info.incoming_amt_msat)
 	}
 
+	/// Returns whether the intercepted HTLC indicated by `intercept_id` is still held, i.e., has
+	/// neither been forwarded nor failed back yet.
+	#[doc(hidden)]
+	pub fn is_intercepted_htlc_pending(&self, intercept_id: InterceptId) -> bool {
+		self.pending_intercepted_htlcs.lock().unwrap().contains_key(&intercept_id)
+	}
+
 	/// Fails the intercepted HTLC indicated by intercept_id. Should only be called in response to
 	/// an [`HTLCIntercepted`] event. See [`ChannelManager::forward_intercepted_htlc`].
 	///
@@ -7985,7 +8009,8 @@ where
 								claimable_payment.htlcs.iter_mut()
 									.for_each(|htlc| htlc.total_value_received = Some(amount_msat));
 								let counterparty_skimmed_fee_msat = claimable_payment.htlcs.iter()
-									.map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0)).sum();
+									.map(|htlc| htlc.counterparty_skimmed_fee_msat.unwrap_or(0))
+									.fold(0, u64::saturating_add);
 								debug_assert!(total_value.saturating_sub(amount_msat) <=
 									counterparty_skimmed_fee_msat);
 								claimable_payment.htlcs.sort();
@@ -8875,50 +8900,8 @@ where
 		};
 		debug_assert!(!sources.is_empty());
 
-		// Just in case one HTLC has been failed between when we generated the `PaymentClaimable`
-		// and when we got here we need to check that the amount we're about to claim matches the
-		// amount we told the user in the last `PaymentClaimable`. We also do a sanity-check that
-		// the MPP parts all have the same `total_msat`.
-		let mut claimable_amt_msat = 0;
-		let mut prev_total_msat = None;
-		let mut expected_amt_msat = None;
-		let mut valid_mpp = true;
 		let mut errs = Vec::new();
-		let per_peer_state = self.per_peer_state.read().unwrap();
-		for htlc in sources.iter() {
-			if prev_total_msat.is_some() && prev_total_msat != Some(htlc.total_msat) {
-				log_error!(self.logger, "Somehow ended up with an MPP payment with different expected total amounts - this should not be reachable!");
-				debug_assert!(false);
-				valid_mpp = false;
-				break;
-			}
-			prev_total_msat = Some(htlc.total_msat);
-
-			if expected_amt_msat.is_some() && expected_amt_msat != htlc.total_value_received {
-				log_error!(self.logger, "Somehow ended up with an MPP payment with different received total amounts - this should not be reachable!");
-				debug_assert!(false);
-				valid_mpp = false;
-				break;
-			}
-			expected_amt_msat = htlc.total_value_received;
-			claimable_amt_msat += htlc.value;
-		}
-		mem::drop(per_peer_state);
-		if sources.is_empty() || expected_amt_msat.is_none() {
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
-			log_info!(
-				self.logger,
-				"Attempted to claim an incomplete payment which no longer had any available HTLCs!"
-			);
-			return;
-		}
-		if claimable_amt_msat != expected_amt_msat.unwrap() {
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
-			log_info!(self.logger, "Attempted to claim an incomplete payment, expected {} msat, had {} available to claim.",
-				expected_amt_msat.unwrap(), claimable_amt_msat);
-			return;
-		}
-		if valid_mpp {
+		{
 			let mpp_parts: Vec<_> = sources
 				.iter()
 				.filter_map(|htlc| {
@@ -9005,19 +8988,6 @@ where
 					},
 				);
 			}
-		} else {
-			for htlc in sources {
-				let err_data =
-					invalid_payment_err_data(htlc.value, self.best_block.read().unwrap().height);
-				let source = HTLCSource::PreviousHopData(htlc.prev_hop);
-				let reason = HTLCFailReason::reason(
-					LocalHTLCFailureReason::IncorrectPaymentDetails,
-					err_data,
-				);
-				let receiver = HTLCHandlingFailureType::Receive { payment_hash };
-				self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, receiver, None);
-			}
-			self.claimable_payments.lock().unwrap().pending_claiming_payments.remove(&payment_hash);
 		}
 
 		// Now we can handle any errors which were generated.

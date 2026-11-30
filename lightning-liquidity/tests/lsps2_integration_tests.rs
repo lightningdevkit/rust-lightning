@@ -13,6 +13,7 @@ use lightning::events::{ClosureReason, Event, HTLCHandlingFailureType};
 use lightning::get_event_msg;
 use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::channelmanager::PaymentId;
+use lightning::ln::channelmanager::RecipientOnionFields;
 use lightning::ln::channelmanager::Retry;
 use lightning::ln::functional_test_utils::create_funding_transaction;
 use lightning::ln::functional_test_utils::do_commitment_signed_dance;
@@ -47,15 +48,16 @@ use lightning::ln::functional_test_utils::{
 use lightning::ln::functional_test_utils::{create_network, Node};
 use lightning::ln::peer_handler::CustomMessageHandler;
 use lightning::log_error;
-use lightning::routing::router::{RouteHint, RouteHintHop};
+use lightning::routing::router::{PaymentParameters, RouteHint, RouteHintHop, RouteParameters};
 use lightning::sign::NodeSigner;
+use lightning::util::config::UserConfig;
 use lightning::util::errors::APIError;
 use lightning::util::logger::Logger;
 use lightning::util::test_utils::{TestBroadcaster, TestStore};
 
 use lightning_invoice::{Bolt11Invoice, InvoiceBuilder, RoutingFees};
 
-use lightning_types::payment::PaymentHash;
+use lightning_types::payment::{PaymentHash, PaymentSecret};
 
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -68,6 +70,7 @@ use std::time::Duration;
 
 const MAX_PENDING_REQUESTS_PER_PEER: usize = 10;
 const MAX_TOTAL_PENDING_REQUESTS: usize = 1000;
+const MAX_PENDING_HTLCS_PER_JIT_CHANNEL: usize = 50;
 
 fn build_lsps2_configs() -> ([u8; 32], LiquidityServiceConfig, LiquidityClientConfig) {
 	let promise_secret = [42; 32];
@@ -482,6 +485,349 @@ fn do_channel_open_failed(stale_intercept: bool) {
 		.htlc_intercepted(intercept_scid, intercept_id, amount_msat, payment_hash)
 		.unwrap();
 	assert_open();
+}
+
+/// Sends an HTLC of `amount_msat` from the payer to the intercept scid and returns its id once
+/// the service's channel manager intercepted it, leaving it to the caller to hand it to the LSPS2
+/// service.
+fn intercept_payer_htlc(
+	lsps_nodes: &LSPSNodesWithPayer, intercept_scid: u64, amount_msat: u64,
+	payment_hash: PaymentHash, payment_id: PaymentId,
+) -> InterceptId {
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = *lsps_nodes;
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let route_hint = RouteHint(vec![RouteHintHop {
+		src_node_id: service_node_id,
+		short_channel_id: intercept_scid,
+		fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+		cltv_expiry_delta: 144,
+		htlc_minimum_msat: None,
+		htlc_maximum_msat: None,
+	}]);
+	let payment_params =
+		PaymentParameters::from_node_id(client_node.inner.node.get_our_node_id(), 144)
+			.with_route_hints(vec![route_hint])
+			.unwrap();
+	let route_params = RouteParameters::from_payment_params_and_value(payment_params, amount_msat);
+	let recipient_onion = RecipientOnionFields::secret_only(PaymentSecret([42; 32]));
+	payer_node
+		.node
+		.send_payment(payment_hash, recipient_onion, payment_id, route_params, Retry::Attempts(0))
+		.unwrap();
+	check_added_monitors!(payer_node, 1);
+	let events = payer_node.node.get_and_clear_pending_msg_events();
+	assert_eq!(events.len(), 1);
+	let ev = SendEvent::from_event(events[0].clone());
+	service_node.inner.node.handle_update_add_htlc(payer_node.node.get_our_node_id(), &ev.msgs[0]);
+	do_commitment_signed_dance(&service_node.inner, &payer_node, &ev.commitment_msg, false, true);
+	service_node.inner.node.process_pending_htlc_forwards();
+
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::HTLCIntercepted { intercept_id, requested_next_hop_scid, .. } => {
+			assert_eq!(*requested_next_hop_scid, intercept_scid);
+			*intercept_id
+		},
+		other => panic!("Expected HTLCIntercepted, got {:?}", other),
+	}
+}
+
+/// Fails back the given intercepted HTLC and hands the resulting failure to the LSPS2 service, as
+/// happens when an intercepted HTLC times out.
+fn fail_intercepted_htlc(service_node: &LiquidityNode, intercept_id: InterceptId) {
+	service_node.inner.node.fail_intercepted_htlc(intercept_id).unwrap();
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::HTLCHandlingFailed { failure_type, .. } => {
+			let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+			service_handler.htlc_handling_failed(failure_type.clone()).unwrap();
+		},
+		other => panic!("Expected HTLCHandlingFailed, got {:?}", other),
+	}
+}
+
+fn setup_intercepting_lsps2_nodes_with_payer<'a, 'b: 'c, 'c>(
+	nodes: Vec<Node<'a, 'b, 'c>>,
+) -> (LSPSNodesWithPayer<'a, 'b, 'c>, [u8; 32]) {
+	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+	create_chan_between_nodes_with_value(
+		&lsps_nodes.payer_node,
+		&lsps_nodes.service_node.inner,
+		2_000_000,
+		100_000,
+	);
+	(lsps_nodes, promise_secret)
+}
+
+fn intercepting_service_config() -> UserConfig {
+	let mut service_node_config = test_default_channel_config();
+	service_node_config.accept_intercept_htlcs = true;
+	service_node_config
+}
+
+#[test]
+fn timed_out_part_does_not_count_towards_jit_open() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(intercepting_service_config()), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let service_node = &lsps_nodes.service_node;
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let intercept_scid = service_node.node.get_intercept_scid();
+	let payment_hash = PaymentHash([42; 32]);
+	execute_lsps2_dance(
+		&lsps_nodes,
+		intercept_scid,
+		42,
+		144,
+		promise_secret,
+		Some(1_000_000),
+		1_000,
+	);
+
+	let timed_out_part = intercept_payer_htlc(
+		&lsps_nodes,
+		intercept_scid,
+		400_000,
+		payment_hash,
+		PaymentId([1; 32]),
+	);
+	let second_part = intercept_payer_htlc(
+		&lsps_nodes,
+		intercept_scid,
+		600_000,
+		payment_hash,
+		PaymentId([2; 32]),
+	);
+	let third_part = intercept_payer_htlc(
+		&lsps_nodes,
+		intercept_scid,
+		400_000,
+		payment_hash,
+		PaymentId([3; 32]),
+	);
+	service_handler
+		.htlc_intercepted(intercept_scid, timed_out_part, 400_000, payment_hash)
+		.unwrap();
+	assert!(service_node.liquidity_manager.next_event().is_none());
+	fail_intercepted_htlc(service_node, timed_out_part);
+
+	// Without the timed-out part, these only add up to the payment size once both arrived.
+	service_handler.htlc_intercepted(intercept_scid, second_part, 600_000, payment_hash).unwrap();
+	assert!(service_node.liquidity_manager.next_event().is_none());
+	service_handler.htlc_intercepted(intercept_scid, third_part, 400_000, payment_hash).unwrap();
+	assert!(matches!(
+		service_node.liquidity_manager.next_event(),
+		Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }))
+	));
+}
+
+/// Several payments, each split over several HTLCs, share one intercept scid. A failure on that
+/// scid concerns exactly one HTLC, so the others -- including the parts of unrelated payments,
+/// which may belong to entirely different payers -- have to survive it.
+#[test]
+fn failed_part_preserves_other_queued_payments() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(intercepting_service_config()), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let service_node = &lsps_nodes.service_node;
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+	let intercept_scid = service_node.node.get_intercept_scid();
+	let payment_size_msat = 1_000_000;
+	execute_lsps2_dance(
+		&lsps_nodes,
+		intercept_scid,
+		42,
+		144,
+		promise_secret,
+		Some(payment_size_msat),
+		1_000,
+	);
+
+	// One part of the payment that is about to fail, and one part of an unrelated payment.
+	let doomed_hash = PaymentHash([42; 32]);
+	let other_hash = PaymentHash([43; 32]);
+	let doomed_part =
+		intercept_payer_htlc(&lsps_nodes, intercept_scid, 400_000, doomed_hash, PaymentId([1; 32]));
+	let other_part =
+		intercept_payer_htlc(&lsps_nodes, intercept_scid, 600_000, other_hash, PaymentId([2; 32]));
+	let other_second_part =
+		intercept_payer_htlc(&lsps_nodes, intercept_scid, 400_000, other_hash, PaymentId([3; 32]));
+	service_handler.htlc_intercepted(intercept_scid, doomed_part, 400_000, doomed_hash).unwrap();
+	service_handler.htlc_intercepted(intercept_scid, other_part, 600_000, other_hash).unwrap();
+	assert!(service_node.liquidity_manager.next_event().is_none());
+
+	// Only the HTLC that failed may be dropped.
+	fail_intercepted_htlc(service_node, doomed_part);
+	assert!(service_node.liquidity_manager.next_event().is_none());
+
+	// The unrelated payment kept its first part, so a second part completes it and opens the
+	// channel. Had the failure emptied the queue, 400,000msat would be all we had.
+	service_handler
+		.htlc_intercepted(intercept_scid, other_second_part, 400_000, other_hash)
+		.unwrap();
+	assert!(
+		matches!(
+			service_node.liquidity_manager.next_event(),
+			Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }))
+		),
+		"An unrelated payment must survive another HTLC's failure and still open the channel"
+	);
+}
+
+/// A JIT channel holds a bounded number of HTLCs. Once the bound is reached, further HTLCs are
+/// failed back without disturbing the ones already held, so a flood of incomplete payments can
+/// neither grow our state without limit nor knock out the payments that are actually in progress.
+#[test]
+fn queued_htlcs_per_jit_channel_are_capped() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	// The payer's channel has to carry every HTLC the JIT channel holds, plus those on top.
+	let mut service_node_config = intercepting_service_config();
+	service_node_config.channel_handshake_config.our_max_accepted_htlcs =
+		2 * MAX_PENDING_HTLCS_PER_JIT_CHANNEL as u16;
+	let node_chanmgrs =
+		create_node_chanmgrs(3, &node_cfgs, &[Some(service_node_config), None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_intercepting_lsps2_nodes_with_payer(nodes);
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
+
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	let intercept_scid = service_node.node.get_intercept_scid();
+	let cltv_expiry_delta: u32 = 144;
+	let payment_size_msat = Some(1_000_000);
+	execute_lsps2_dance(
+		&lsps_nodes,
+		intercept_scid,
+		42,
+		cltv_expiry_delta,
+		promise_secret,
+		payment_size_msat,
+		1_000,
+	);
+
+	// Fill the JIT channel with the first part of as many distinct payments as it will hold.
+	let mut held_ids = Vec::new();
+	for i in 0..MAX_PENDING_HTLCS_PER_JIT_CHANNEL {
+		let id = i as u8 + 1;
+		let payment_hash = PaymentHash([id; 32]);
+		let intercept_id = intercept_payer_htlc(
+			&lsps_nodes,
+			intercept_scid,
+			400_000,
+			payment_hash,
+			PaymentId([id; 32]),
+		);
+		service_handler
+			.htlc_intercepted(intercept_scid, intercept_id, 400_000, payment_hash)
+			.unwrap();
+		assert!(service_node.liquidity_manager.next_event().is_none());
+		held_ids.push(intercept_id);
+	}
+	// The second part of the first payment, which we only hand to the JIT channel further below.
+	let completing_part = intercept_payer_htlc(
+		&lsps_nodes,
+		intercept_scid,
+		600_000,
+		PaymentHash([1; 32]),
+		PaymentId([200; 32]),
+	);
+
+	// An honest payment arrives on top. On its own it would open the channel, but there is no
+	// room left for it, so it is failed back instead.
+	let invoice = create_jit_invoice(
+		&client_node,
+		service_node_id,
+		intercept_scid,
+		cltv_expiry_delta,
+		payment_size_msat,
+		"over-the-cap",
+		3600,
+	)
+	.unwrap();
+	payer_node
+		.node
+		.pay_for_bolt11_invoice(
+			&invoice,
+			PaymentId(invoice.payment_hash().to_byte_array()),
+			None,
+			Default::default(),
+			Retry::Attempts(0),
+		)
+		.unwrap();
+	check_added_monitors!(payer_node, 1);
+	let events = payer_node.node.get_and_clear_pending_msg_events();
+	let ev = SendEvent::from_event(events[0].clone());
+	service_node.inner.node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+	do_commitment_signed_dance(&service_node.inner, &payer_node, &ev.commitment_msg, false, true);
+	service_node.inner.node.process_pending_htlc_forwards();
+
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	let intercept_id = match &events[0] {
+		Event::HTLCIntercepted {
+			intercept_id,
+			requested_next_hop_scid,
+			payment_hash,
+			expected_outbound_amount_msat,
+			..
+		} => {
+			assert_eq!(*requested_next_hop_scid, intercept_scid);
+			let result = service_handler.htlc_intercepted(
+				*requested_next_hop_scid,
+				*intercept_id,
+				*expected_outbound_amount_msat,
+				*payment_hash,
+			);
+			match result {
+				Err(APIError::APIMisuseError { err }) => {
+					assert!(err.contains("limit"), "unexpected error: {}", err)
+				},
+				other => panic!("Expected the HTLC over the cap to be rejected, got {:?}", other),
+			}
+			*intercept_id
+		},
+		other => panic!("Expected HTLCIntercepted, got {:?}", other),
+	};
+
+	// The HTLC over the cap was failed back and is no longer pending with the channel manager.
+	let events = service_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	match &events[0] {
+		Event::HTLCHandlingFailed {
+			failure_type: HTLCHandlingFailureType::InvalidForward { requested_forward_scid },
+			..
+		} => {
+			assert_eq!(*requested_forward_scid, intercept_scid);
+		},
+		other => panic!("Expected HTLCHandlingFailed, got {:?}", other),
+	}
+	assert!(service_node.inner.node.fail_intercepted_htlc(intercept_id).is_err());
+	assert!(service_node.liquidity_manager.next_event().is_none());
+
+	// Everything held before stays in place. Once one held part times out there is room again,
+	// and completing one of the held payments opens the channel.
+	fail_intercepted_htlc(service_node, held_ids[1]);
+	service_handler
+		.htlc_intercepted(intercept_scid, completing_part, 600_000, PaymentHash([1; 32]))
+		.unwrap();
+	assert!(
+		matches!(
+			service_node.liquidity_manager.next_event(),
+			Some(LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }))
+		),
+		"Rejecting an HTLC over the cap must leave the held payments intact"
+	);
 }
 
 #[test]
@@ -2612,6 +2958,226 @@ fn client_trusts_lsp_end_to_end_test() {
 	assert!(broadcasted.iter().any(|b| b.compute_txid() == funding_tx.compute_txid()));
 
 	expect_payment_sent(&payer_node, preimage.unwrap(), Some(total_fee_msat), true, true);
+}
+
+/// Forwarding the fee payment can fail after the JIT channel became ready, e.g. because a held
+/// HTLC already timed out at the channel manager by the time we learn that the channel is ready.
+/// The payment must then be treated as failed rather than vanish from the JIT channel's state, so
+/// that the next attempt to pay can still complete over the channel.
+#[test]
+fn failed_fee_payment_forward_releases_held_htlcs() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut service_node_config = test_default_channel_config();
+	service_node_config.accept_intercept_htlcs = true;
+
+	let mut client_node_config = test_default_channel_config();
+	client_node_config.manually_accept_inbound_channels = true;
+	client_node_config.channel_config.accept_underpaying_htlcs = true;
+
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(service_node_config), Some(client_node_config), None],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
+
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	create_chan_between_nodes_with_value(&payer_node, &service_node.inner, 2_000_000, 100_000);
+
+	let intercept_scid = service_node.node.get_intercept_scid();
+	let user_channel_id = 42;
+	let cltv_expiry_delta: u32 = 144;
+	let payment_size_msat = Some(1_000_000);
+	let fee_base_msat = 1000;
+
+	execute_lsps2_dance(
+		&lsps_nodes,
+		intercept_scid,
+		user_channel_id,
+		cltv_expiry_delta,
+		promise_secret,
+		payment_size_msat,
+		fee_base_msat,
+	);
+
+	let invoice = create_jit_invoice(
+		&client_node,
+		service_node_id,
+		intercept_scid,
+		cltv_expiry_delta,
+		payment_size_msat,
+		"pay-again-after-forward-failure",
+		3600,
+	)
+	.unwrap();
+
+	let pay_invoice = |payment_id: PaymentId| {
+		payer_node
+			.node
+			.pay_for_bolt11_invoice(
+				&invoice,
+				payment_id,
+				None,
+				Default::default(),
+				Retry::Attempts(0),
+			)
+			.unwrap();
+		check_added_monitors!(payer_node, 1);
+		let mut events = payer_node.node.get_and_clear_pending_msg_events();
+		assert_eq!(events.len(), 1);
+		let ev = SendEvent::from_event(events.remove(0));
+
+		service_node.inner.node.handle_update_add_htlc(payer_node_id, &ev.msgs[0]);
+		do_commitment_signed_dance(
+			&service_node.inner,
+			&payer_node,
+			&ev.commitment_msg,
+			false,
+			true,
+		);
+		service_node.inner.node.process_pending_htlc_forwards();
+
+		let events = service_node.inner.node.get_and_clear_pending_events();
+		assert_eq!(events.len(), 1);
+		match &events[0] {
+			Event::HTLCIntercepted {
+				intercept_id,
+				requested_next_hop_scid,
+				payment_hash,
+				expected_outbound_amount_msat,
+				..
+			} => {
+				assert_eq!(*requested_next_hop_scid, intercept_scid);
+				service_handler
+					.htlc_intercepted(
+						*requested_next_hop_scid,
+						*intercept_id,
+						*expected_outbound_amount_msat,
+						*payment_hash,
+					)
+					.unwrap();
+				(*intercept_id, *payment_hash, *expected_outbound_amount_msat)
+			},
+			other => panic!("Expected HTLCIntercepted event, got: {:?}", other),
+		}
+	};
+
+	let first_payment_id = PaymentId([1; 32]);
+	let (intercept_id, payment_hash, expected_outbound_amount_msat) = pay_invoice(first_payment_id);
+
+	match service_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel { .. }) => {},
+		other => panic!("Expected OpenChannel event, got: {:?}", other),
+	};
+
+	let (channel_id, _funding_tx) = create_channel_with_manual_broadcast(
+		&service_node_id,
+		&client_node_id,
+		&service_node,
+		&client_node,
+		user_channel_id,
+		&expected_outbound_amount_msat,
+		true,
+	);
+
+	// The channel open took so long that the channel manager times out the held HTLC and fails
+	// it back on its own. We learn of the channel becoming ready before we get to process that
+	// failure, so the JIT channel still believes the HTLC to be held when it tries to forward it.
+	let mut timed_out = false;
+	for _ in 0..200 {
+		connect_blocks(&service_node.inner, 1);
+		connect_blocks(&client_node.inner, 1);
+		connect_blocks(&payer_node, 1);
+		let events = service_node.inner.node.get_and_clear_pending_events();
+		if events.is_empty() {
+			continue;
+		}
+		assert_eq!(events.len(), 1, "{:?}", events);
+		match &events[0] {
+			Event::HTLCHandlingFailed {
+				failure_type: HTLCHandlingFailureType::InvalidForward { requested_forward_scid },
+				..
+			} => {
+				assert_eq!(*requested_forward_scid, intercept_scid);
+			},
+			other => panic!("Expected HTLCHandlingFailed, got {:?}", other),
+		}
+		timed_out = true;
+		break;
+	}
+	assert!(timed_out, "The held HTLC must time out at the channel manager");
+	assert!(!service_node.inner.node.is_intercepted_htlc_pending(intercept_id));
+
+	let result = service_handler.channel_ready(user_channel_id, &channel_id, &client_node_id);
+	assert!(result.is_err(), "Failing to forward the fee payment must be reported");
+	assert!(service_node.inner.node.get_and_clear_pending_events().is_empty());
+
+	// The failure reaches the payer ...
+	service_node.inner.node.process_pending_htlc_forwards();
+	let updates = get_htlc_update_msgs(&service_node.inner, &payer_node_id);
+	check_added_monitors!(service_node.inner, 1);
+	assert_eq!(updates.update_fail_htlcs.len(), 1);
+	payer_node.node.handle_update_fail_htlc(service_node_id, &updates.update_fail_htlcs[0]);
+	do_commitment_signed_dance(
+		&payer_node,
+		&service_node.inner,
+		&updates.commitment_signed,
+		false,
+		true,
+	);
+	let events = payer_node.node.get_and_clear_pending_events();
+	assert!(
+		events.iter().any(|ev| matches!(ev,
+			Event::PaymentFailed { payment_id, .. } if *payment_id == first_payment_id)),
+		"Expected the first payment to fail, got {:?}",
+		events
+	);
+
+	// ... which pays again. The new attempt is forwarded over the channel that is already open,
+	// rather than queued behind a fee payment that is no longer in flight.
+	let (_, second_payment_hash, _) = pay_invoice(PaymentId([2; 32]));
+	assert_eq!(second_payment_hash, payment_hash);
+	assert!(service_node.liquidity_manager.next_event().is_none());
+
+	service_node.inner.node.process_pending_htlc_forwards();
+	let pay_event = {
+		{
+			let mut added_monitors =
+				service_node.inner.chain_monitor.added_monitors.lock().unwrap();
+			assert_eq!(added_monitors.len(), 1, "The new payment must be forwarded");
+			added_monitors.clear();
+		}
+		let mut events = service_node.inner.node.get_and_clear_pending_msg_events();
+		assert_eq!(events.len(), 1);
+		SendEvent::from_event(events.remove(0))
+	};
+	client_node.inner.node.handle_update_add_htlc(service_node_id, &pay_event.msgs[0]);
+	do_commitment_signed_dance(
+		&client_node.inner,
+		&service_node.inner,
+		&pay_event.commitment_msg,
+		false,
+		true,
+	);
+	client_node.inner.node.process_pending_htlc_forwards();
+
+	let client_events = client_node.inner.node.get_and_clear_pending_events();
+	assert_eq!(client_events.len(), 1);
+	match &client_events[0] {
+		Event::PaymentClaimable { payment_hash: ph, amount_msat, .. } => {
+			assert_eq!(*ph, payment_hash);
+			assert_eq!(*amount_msat, payment_size_msat.unwrap() - fee_base_msat);
+		},
+		other => panic!("Expected PaymentClaimable event on client, got: {:?}", other),
+	};
 }
 
 fn execute_lsps2_dance(
