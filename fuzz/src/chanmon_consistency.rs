@@ -2783,6 +2783,7 @@ fn make_channel(
 		if let events::Event::OpenChannelRequest {
 			ref temporary_channel_id,
 			ref counterparty_node_id,
+			ref inbound_channel_request_counter,
 			..
 		} = events[0]
 		{
@@ -2793,6 +2794,7 @@ fn make_channel(
 				dest.accept_inbound_channel_from_trusted_peer(
 					temporary_channel_id,
 					counterparty_node_id,
+					*inbound_channel_request_counter,
 					user_channel_id,
 					TrustedChannelFeatures::ZeroReserve,
 					None,
@@ -2802,6 +2804,7 @@ fn make_channel(
 				dest.accept_inbound_channel(
 					temporary_channel_id,
 					counterparty_node_id,
+					*inbound_channel_request_counter,
 					user_channel_id,
 					None,
 				)

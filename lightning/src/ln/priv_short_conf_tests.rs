@@ -886,12 +886,17 @@ fn test_0conf_channel_with_async_monitor() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroConf,
 					None,
@@ -1414,11 +1419,21 @@ fn test_zero_conf_accept_reject() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			// Assert we fail to accept via the non-0conf method
 			assert!(nodes[1]
 				.node
-				.accept_inbound_channel(&temporary_channel_id, &node_a_id, 0, None)
+				.accept_inbound_channel(
+					&temporary_channel_id,
+					&node_a_id,
+					*inbound_channel_request_counter,
+					0,
+					None
+				)
 				.is_err());
 		},
 		_ => panic!(),
@@ -1447,13 +1462,18 @@ fn test_zero_conf_accept_reject() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			// Assert we can accept via the 0conf method
 			assert!(nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroConf,
 					None,
@@ -1491,12 +1511,17 @@ fn test_connect_before_funding() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			nodes[1]
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&node_a_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroConf,
 					None,

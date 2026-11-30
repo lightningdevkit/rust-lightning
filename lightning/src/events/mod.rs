@@ -1922,6 +1922,18 @@ pub enum Event {
 		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
 		/// [`ChannelManager::force_close_broadcasting_latest_txn`]: crate::ln::channelmanager::ChannelManager::force_close_broadcasting_latest_txn
 		counterparty_node_id: PublicKey,
+		/// A counter that identifies this specific inbound channel request.
+		///
+		/// A counterparty may withdraw a channel request (e.g. by sending an `error` message for
+		/// it) and re-use its `temporary_channel_id` for a different request while the
+		/// [`Event::OpenChannelRequest`] for the withdrawn request is still pending. The counter
+		/// ties a response to the exact request this event was generated for: when responding to
+		/// the request, the `inbound_channel_request_counter` must be passed back to the
+		/// `ChannelManager` through [`ChannelManager::accept_inbound_channel`] verbatim,
+		/// unmodified. Accepting with any other value will fail.
+		///
+		/// [`ChannelManager::accept_inbound_channel`]: crate::ln::channelmanager::ChannelManager::accept_inbound_channel
+		inbound_channel_request_counter: u64,
 		/// The channel value of the requested channel.
 		funding_satoshis: u64,
 		/// If `channel_negotiation_type` is `InboundChannelFunds::DualFunded`, this indicates that the peer wishes to
@@ -2588,6 +2600,7 @@ impl Writeable for Event {
 			&Event::OpenChannelRequest {
 				ref temporary_channel_id,
 				ref counterparty_node_id,
+				ref inbound_channel_request_counter,
 				ref funding_satoshis,
 				ref channel_negotiation_type,
 				ref channel_type,
@@ -2595,6 +2608,7 @@ impl Writeable for Event {
 				ref params,
 			} => {
 				55u8.write(writer)?;
+				let inbound_channel_request_counter = Some(*inbound_channel_request_counter);
 				write_tlv_fields!(writer, {
 					(1, temporary_channel_id, required),
 					(3, counterparty_node_id, required),
@@ -2603,6 +2617,7 @@ impl Writeable for Event {
 					(9, channel_type, required),
 					(11, is_announced, required),
 					(13, params, required),
+					(15, inbound_channel_request_counter, option),
 				});
 			},
 			&Event::PaymentClaimed {
@@ -3607,10 +3622,16 @@ impl MaybeReadable for Event {
 						(9, channel_type, required),
 						(11, is_announced, required),
 						(13, params, required),
+						(15, inbound_channel_request_counter, option),
 					});
 					Ok(Some(Event::OpenChannelRequest {
 						temporary_channel_id: temporary_channel_id.0.unwrap(),
 						counterparty_node_id: counterparty_node_id.0.unwrap(),
+						// Events written before the counter existed never carried one. Such an
+						// event cannot be answered correctly anymore, which `0` ensures by
+						// never matching a live request.
+						inbound_channel_request_counter: inbound_channel_request_counter
+							.unwrap_or(0),
 						funding_satoshis: funding_satoshis.0.unwrap(),
 						channel_negotiation_type: channel_negotiation_type.0.unwrap(),
 						channel_type: channel_type.0.unwrap(),

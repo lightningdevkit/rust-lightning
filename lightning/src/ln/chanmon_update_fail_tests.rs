@@ -3221,20 +3221,34 @@ fn do_test_outbound_reload_without_init_mon(use_0conf: bool) {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			if use_0conf {
 				nodes[1]
 					.node
 					.accept_inbound_channel_from_trusted_peer(
 						&chan_id,
 						&node_a_id,
+						*inbound_channel_request_counter,
 						0,
 						TrustedChannelFeatures::ZeroConf,
 						None,
 					)
 					.unwrap();
 			} else {
-				nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
+				nodes[1]
+					.node
+					.accept_inbound_channel(
+						&chan_id,
+						&node_a_id,
+						*inbound_channel_request_counter,
+						0,
+						None,
+					)
+					.unwrap();
 			}
 		},
 		_ => panic!("Unexpected event"),
@@ -3337,20 +3351,34 @@ fn do_test_outbound_reload_with_completed_init_mon(use_0conf: bool) {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			if use_0conf {
 				nodes[1]
 					.node
 					.accept_inbound_channel_from_trusted_peer(
 						&chan_id,
 						&node_a_id,
+						*inbound_channel_request_counter,
 						0,
 						TrustedChannelFeatures::ZeroConf,
 						None,
 					)
 					.unwrap();
 			} else {
-				nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
+				nodes[1]
+					.node
+					.accept_inbound_channel(
+						&chan_id,
+						&node_a_id,
+						*inbound_channel_request_counter,
+						0,
+						None,
+					)
+					.unwrap();
 			}
 		},
 		_ => panic!("Unexpected event"),
@@ -3469,8 +3497,21 @@ fn test_outbound_reload_funding_confirmed_during_downtime() {
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
-			nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
+			nodes[1]
+				.node
+				.accept_inbound_channel(
+					&chan_id,
+					&node_a_id,
+					*inbound_channel_request_counter,
+					0,
+					None,
+				)
+				.unwrap();
 		},
 		_ => panic!("Unexpected event"),
 	};
@@ -3630,20 +3671,34 @@ fn do_test_inbound_reload_without_init_mon(use_0conf: bool, lock_commitment: boo
 	let events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id: chan_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id: chan_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			if use_0conf {
 				nodes[1]
 					.node
 					.accept_inbound_channel_from_trusted_peer(
 						&chan_id,
 						&node_a_id,
+						*inbound_channel_request_counter,
 						0,
 						TrustedChannelFeatures::ZeroConf,
 						None,
 					)
 					.unwrap();
 			} else {
-				nodes[1].node.accept_inbound_channel(&chan_id, &node_a_id, 0, None).unwrap();
+				nodes[1]
+					.node
+					.accept_inbound_channel(
+						&chan_id,
+						&node_a_id,
+						*inbound_channel_request_counter,
+						0,
+						None,
+					)
+					.unwrap();
 			}
 		},
 		_ => panic!("Unexpected event"),

@@ -10598,11 +10598,17 @@ pub fn test_cancelled_async_event_processing_can_resume() {
 	let accepted = Cell::new(0);
 	let node = nodes[1].node;
 	let retry_handler = |event: Event| match event {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			inbound_channel_request_counter,
+			..
+		} => {
 			let user_channel_id = accepted.get() as u128 + 50;
 			node.accept_inbound_channel(
 				&temporary_channel_id,
 				&counterparty_node_id,
+				inbound_channel_request_counter,
 				user_channel_id,
 				None,
 			)
@@ -10639,9 +10645,20 @@ pub fn test_cancelled_async_event_processing_can_resume() {
 	let accepted = Cell::new(false);
 	let node = nodes[1].node;
 	let retry_handler = |event: Event| match event {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
-			node.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, 60, None)
-				.unwrap();
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
+			node.accept_inbound_channel(
+				&temporary_channel_id,
+				&counterparty_node_id,
+				*inbound_channel_request_counter,
+				60,
+				None,
+			)
+			.unwrap();
 			accepted.set(true);
 			Ok(())
 		},
