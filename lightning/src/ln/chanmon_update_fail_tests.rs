@@ -6271,13 +6271,28 @@ fn test_monitor_update_after_funding_spend() {
 	do_test_monitor_update_after_funding_spend(true);
 }
 
-#[test]
-fn test_stale_manager_with_since_applied_blocked_mon_update() {
+#[derive(Clone, Copy, PartialEq)]
+enum StaleManagerHtlcState {
+	// The HTLC was in the holding cell of the stale `ChannelManager` and has since been committed
+	// to the counterparty.
+	InHoldingCell,
+	// The HTLC was added in a blocked `ChannelMonitorUpdate` of the stale `ChannelManager` and the
+	// update has since been applied to the `ChannelMonitor`.
+	InBlockedMonUpdate,
+	// The HTLC was in the holding cell of the stale `ChannelManager` and has since been claimed by
+	// the counterparty off-chain, leaving only the claim event pending in the `ChannelMonitor`.
+	ClaimEventPending,
+}
+
+fn do_test_stale_manager_with_since_sent_htlc(stale_manager_htlc_state: StaleManagerHtlcState) {
 	// When a `ChannelManager` is stale compared to a `ChannelMonitor`, it force-closes the channel
 	// on startup and fails backwards any HTLCs the counterparty was never committed to, including
-	// HTLCs added in a blocked `ChannelMonitorUpdate`. A blocked update may have since been
-	// applied to the `ChannelMonitor` and its commitment transaction sent to the counterparty, in
-	// which case the HTLCs must not be failed backwards.
+	// HTLCs in the holding cell and HTLCs added in a blocked `ChannelMonitorUpdate`. The holding
+	// cell may have since been freed or the blocked update applied to the `ChannelMonitor` and
+	// the commitment transaction sent to the counterparty, in which case the HTLCs must not be
+	// failed backwards. The HTLC may even have since been claimed by the counterparty off-chain,
+	// leaving only the resulting claim event pending in the `ChannelMonitor`, in which case the
+	// claim event must be allowed to drive the HTLC's resolution instead.
 	let chanmon_cfgs = create_chanmon_cfgs(3);
 	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
 	let persister;
@@ -6329,11 +6344,17 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	nodes[1].node.process_pending_htlc_forwards();
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+	let stale_node_b_ser_holding_cell = nodes[1].node.encode();
 
 	nodes[1].node.handle_revoke_and_ack(node_c_id, &cs_raa);
 	check_added_monitors(&nodes[1], 0);
 	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
-	let stale_node_b_ser = nodes[1].node.encode();
+	let stale_node_b_ser = match stale_manager_htlc_state {
+		StaleManagerHtlcState::InHoldingCell | StaleManagerHtlcState::ClaimEventPending => {
+			stale_node_b_ser_holding_cell
+		},
+		StaleManagerHtlcState::InBlockedMonUpdate => nodes[1].node.encode(),
+	};
 
 	// Handling the `PaymentSent` event releases the blocked `ChannelMonitorUpdate`, after which
 	// payment 2's HTLC is sent to C. Then move the `ChannelMonitor` beyond the stale
@@ -6345,9 +6366,44 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	nodes[2].node.handle_update_add_htlc(node_b_id, &bs_add.update_add_htlcs[0]);
 	nodes[2].node.handle_commitment_signed_batch_test(node_b_id, &bs_add.commitment_signed);
 	check_added_monitors(&nodes[2], 1);
-	let (cs_raa_2, _) = get_revoke_commit_msgs(&nodes[2], &node_b_id);
+	let (cs_raa_2, cs_raa_2_cs) = get_revoke_commit_msgs(&nodes[2], &node_b_id);
 	nodes[1].node.handle_revoke_and_ack(node_c_id, &cs_raa_2);
 	check_added_monitors(&nodes[1], 1);
+
+	if stale_manager_htlc_state == StaleManagerHtlcState::ClaimEventPending {
+		// Settle the HTLC off-chain, leaving its claim event to resolve it after reload.
+		nodes[1].node.handle_commitment_signed_batch_test(node_c_id, &cs_raa_2_cs);
+		check_added_monitors(&nodes[1], 1);
+		let bs_raa_add = get_event_msg!(nodes[1], MessageSendEvent::SendRevokeAndACK, node_c_id);
+		nodes[2].node.handle_revoke_and_ack(node_b_id, &bs_raa_add);
+		check_added_monitors(&nodes[2], 1);
+		expect_and_process_pending_htlcs(&nodes[2], false);
+		expect_payment_claimable!(nodes[2], payment_hash_2, payment_secret_2, 900_000);
+		nodes[2].node.claim_funds(preimage_2, Default::default());
+		check_added_monitors(&nodes[2], 1);
+		expect_payment_claimed!(nodes[2], payment_hash_2, 900_000);
+		let cs_fulfill_2 = get_htlc_update_msgs(&nodes[2], &node_b_id);
+		nodes[1]
+			.node
+			.handle_update_fulfill_htlc(node_c_id, cs_fulfill_2.update_fulfill_htlcs[0].clone());
+		check_added_monitors(&nodes[1], 1);
+		// Drop the upstream claim messages; the monitor must replay the claim after reload.
+		let _ = get_htlc_update_msgs(&nodes[1], &node_a_id);
+		do_commitment_signed_dance(
+			&nodes[1],
+			&nodes[2],
+			&cs_fulfill_2.commitment_signed,
+			false,
+			false,
+		);
+
+		let monitor = get_monitor!(nodes[1], chan_id_bc);
+		assert!(monitor.get_all_current_outbound_htlcs().is_empty());
+		assert!(monitor.list_unacked_monitor_events().iter().any(|(_, event)| {
+			matches!(event, MonitorEvent::HTLCEvent(update)
+				if update.payment_hash == payment_hash_2 && update.payment_preimage == Some(preimage_2))
+		}));
+	}
 
 	let mon_ab_ser = get_monitor!(nodes[1], chan_id_ab).encode();
 	let mon_bc_ser = get_monitor!(nodes[1], chan_id_bc).encode();
@@ -6360,16 +6416,27 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 		nodes_1_deserialized
 	);
 	nodes[1].node.test_process_background_events();
-	check_added_monitors(&nodes[1], 1);
-
-	// Payment 2's HTLC is left for the `ChannelMonitor` to resolve as C has a commitment
-	// transaction including it.
+	let claimed_off_chain = stale_manager_htlc_state == StaleManagerHtlcState::ClaimEventPending;
+	// An off-chain claim also advances the upstream monitor, closing both channels on reload.
+	check_added_monitors(&nodes[1], if claimed_off_chain { 2 } else { 1 });
 	let events = nodes[1].node.get_and_clear_pending_events();
-	assert_eq!(events.len(), 2, "{events:?}");
+	assert_eq!(events.len(), if claimed_off_chain { 4 } else { 2 }, "{events:?}");
 	assert!(matches!(events[0], Event::PaymentSent { .. }), "{events:?}");
 	let reason = ClosureReason::OutdatedChannelManager;
 	assert!(matches!(&events[1], Event::ChannelClosed { reason: r, .. } if *r == reason));
 	assert!(!nodes[1].node.needs_pending_htlc_processing());
+	if claimed_off_chain {
+		assert!(matches!(&events[2], Event::ChannelClosed { reason: r, .. } if *r == reason));
+		assert!(
+			matches!(events[3], Event::PaymentForwarded { claim_from_onchain_tx: false, .. }),
+			"{events:?}"
+		);
+		check_added_monitors(&nodes[1], 1);
+		return;
+	}
+
+	// Payment 2's HTLC is left for the `ChannelMonitor` to resolve as C has a commitment
+	// transaction including it.
 	assert!(get_monitor!(nodes[1], chan_id_bc)
 		.get_all_current_outbound_htlcs()
 		.values()
@@ -6409,6 +6476,21 @@ fn test_stale_manager_with_since_applied_blocked_mon_update() {
 	nodes[0].node.handle_update_fulfill_htlc(node_b_id, bs_claim.update_fulfill_htlcs[0].clone());
 	do_commitment_signed_dance(&nodes[0], &nodes[1], &bs_claim.commitment_signed, false, false);
 	expect_payment_sent(&nodes[0], preimage_2, None, true, true);
+}
+
+#[test]
+fn test_stale_manager_with_since_freed_holding_cell_htlc() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InHoldingCell);
+}
+
+#[test]
+fn test_stale_manager_with_since_applied_blocked_mon_update() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::InBlockedMonUpdate);
+}
+
+#[test]
+fn test_stale_manager_with_since_claimed_off_chain_htlc() {
+	do_test_stale_manager_with_since_sent_htlc(StaleManagerHtlcState::ClaimEventPending);
 }
 
 #[derive(Clone, Copy, PartialEq)]
