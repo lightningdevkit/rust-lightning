@@ -911,6 +911,11 @@ pub const MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS: u64 = 546;
 /// The maximum channel dust limit we will accept from our counterparty.
 pub const MAX_CHAN_DUST_LIMIT_SATOSHIS: u64 = MAX_STD_OUTPUT_DUST_LIMIT_SATOSHIS;
 
+/// The maximum number of splice funding transactions we will have signed a commitment transaction
+/// for in a negotiation that was abandoned before we refuse any further negotiations initiated by
+/// our counterparty.
+pub(super) const MAX_UNMONITORED_SIGNED_SPLICE_TXIDS: usize = 100;
+
 /// The dust limit is used for both the commitment transaction outputs as well as the closing
 /// transactions. For cooperative closing transactions, we require segwit outputs, though accept
 /// *any* segwit scripts, which are allowed to be up to 42 bytes in length.
@@ -2064,6 +2069,22 @@ where
 			},
 			ChannelPhase::Funded(chan) => {
 				if let Some(pending_splice) = chan.pending_splice.as_mut() {
+					// Our counterparty may still hold the signature we provided for a funding
+					// transaction whose negotiation was abandoned, so it must never confirm.
+					let signed_splice_txids = &chan.context.unmonitored_signed_splice_txids;
+					if signed_splice_txids.contains(&funding_outpoint.txid) {
+						return Err(AbortReason::PreviouslySignedTransaction);
+					}
+					let counterparty_initiated = pending_splice
+						.funding_negotiation
+						.as_ref()
+						.map_or(false, |funding_negotiation| !funding_negotiation.is_initiator());
+					if counterparty_initiated
+						&& signed_splice_txids.len() >= MAX_UNMONITORED_SIGNED_SPLICE_TXIDS
+					{
+						return Err(AbortReason::TooManyAbandonedNegotiations);
+					}
+
 					pending_splice
 						.funding_negotiation
 						.take()
@@ -2092,6 +2113,13 @@ where
 							match chan.context.get_initial_commitment_signed_v2(&funding, &&logger)
 							{
 								Some(commitment_signed) => {
+									// No `ChannelMonitorUpdate` tracks the commitment transaction
+									// we signed until we receive our counterparty's
+									// `commitment_signed`.
+									chan.context
+										.unmonitored_signed_splice_txids
+										.push(funding_outpoint.txid);
+
 									// Advance the state
 									pending_splice.funding_negotiation =
 										Some(FundingNegotiation::AwaitingSignatures {
@@ -3188,6 +3216,19 @@ where
 	/// This field is cleared once our counterparty sends a `channel_ready` or upon splice funding
 	/// promotion.
 	pub interactive_tx_signing_session: Option<InteractiveTxSigningSession>,
+
+	/// The splice funding transactions we have signed a counterparty commitment transaction for
+	/// without a [`ChannelMonitorUpdate`] tracking it.
+	///
+	/// A funding negotiation may be abandoned after we have sent our initial `commitment_signed`
+	/// for it, at which point the counterparty still holds our signature. We must never let such
+	/// a funding transaction confirm, as the commitment transaction we signed would be one we are
+	/// unable to claim from on-chain, so we refuse to negotiate it again.
+	///
+	/// A funding transaction is removed once its commitment transactions are tracked by a
+	/// [`ChannelMonitorUpdate`], and all of them are cleared once a splice is locked, as none of
+	/// them can confirm any longer.
+	unmonitored_signed_splice_txids: Vec<Txid>,
 }
 
 /// A channel struct implementing this trait can receive an initial counterparty commitment
@@ -3767,6 +3808,7 @@ where
 			is_manual_broadcast: false,
 
 			interactive_tx_signing_session: None,
+			unmonitored_signed_splice_txids: Vec::new(),
 		};
 
 		Ok((funding, channel_context))
@@ -4007,6 +4049,7 @@ where
 			is_manual_broadcast: false,
 
 			interactive_tx_signing_session: None,
+			unmonitored_signed_splice_txids: Vec::new(),
 		};
 
 		Ok((funding, channel_context))
@@ -8025,6 +8068,9 @@ where
 		log_info!(logger, "Received splice initial commitment_signed from peer for channel {} with funding txid {}",
 			&self.context.channel_id(), pending_splice_funding.get_funding_txo().unwrap().txid);
 
+		let funding_txid = pending_splice_funding.get_funding_txo().unwrap().txid;
+		self.context.unmonitored_signed_splice_txids.retain(|txid| *txid != funding_txid);
+
 		self.context.latest_monitor_update_id += 1;
 		let monitor_update = ChannelMonitorUpdate {
 			update_id: self.context.latest_monitor_update_id,
@@ -11327,6 +11373,7 @@ where
 		};
 
 		self.context.interactive_tx_signing_session = None;
+		self.context.unmonitored_signed_splice_txids.clear();
 		self.pending_splice = None;
 		self.context.announcement_sigs = None;
 		self.context.broadcasted_signed_announcement = false;
@@ -15024,6 +15071,7 @@ where
 			(67, pending_outbound_held_htlc_flags, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags, optional_vec), // Added in 0.2
 			(81, expecting_peer_commitment_signed, option), // Added in 0.3, backported to 0.2
+			(83, self.context.unmonitored_signed_splice_txids, optional_vec), // Added in 0.3, backported to 0.2
 		});
 
 		Ok(())
@@ -15387,6 +15435,7 @@ where
 		let mut minimum_depth_override: Option<u32> = None;
 
 		let mut pending_splice: Option<PendingFunding> = None;
+		let mut unmonitored_signed_splice_txids: Option<Vec<Txid>> = None;
 		let mut quiescent_action = None;
 
 		let mut pending_outbound_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
@@ -15441,6 +15490,7 @@ where
 			(67, pending_outbound_held_htlc_flags_opt, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags_opt, optional_vec), // Added in 0.2
 			(81, expecting_peer_commitment_signed, option), // Added in 0.3, backported to 0.2
+			(83, unmonitored_signed_splice_txids, optional_vec), // Added in 0.3, backported to 0.2
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -15832,6 +15882,8 @@ where
 				is_manual_broadcast: is_manual_broadcast.unwrap_or(false),
 
 				interactive_tx_signing_session,
+				unmonitored_signed_splice_txids: unmonitored_signed_splice_txids
+					.unwrap_or_default(),
 			},
 			holder_commitment_point,
 			pending_splice,

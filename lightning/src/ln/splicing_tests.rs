@@ -16,7 +16,9 @@ use crate::chain::ChannelMonitorUpdateStatus;
 use crate::events::bump_transaction::sync::WalletSourceSync;
 use crate::events::{ClosureReason, Event, FundingInfo, HTLCHandlingFailureType};
 use crate::ln::chan_utils;
-use crate::ln::channel::CHANNEL_ANNOUNCEMENT_PROPAGATION_DELAY;
+use crate::ln::channel::{
+	CHANNEL_ANNOUNCEMENT_PROPAGATION_DELAY, MAX_UNMONITORED_SIGNED_SPLICE_TXIDS,
+};
 use crate::ln::channelmanager::{
 	provided_init_features, PaymentId, RecipientOnionFields, BREAKDOWN_TIMEOUT,
 };
@@ -2450,4 +2452,235 @@ fn do_test_splice_out_initiator_reserve_breach_zero_fee_commitments(
 		};
 		acceptor.logger.assert_log("lightning::ln::channelmanager", cannot_splice_out, 1);
 	}
+}
+
+/// Delivers one of the initiator's interactive transaction construction messages to `acceptor`,
+/// returning whether it was the initiator's final `tx_complete`.
+#[cfg(test)]
+fn deliver_construction_msg<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey, event: &MessageSendEvent,
+) -> bool {
+	match event {
+		MessageSendEvent::SendTxAddInput { msg, .. } => {
+			acceptor.node.handle_tx_add_input(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxAddOutput { msg, .. } => {
+			acceptor.node.handle_tx_add_output(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxComplete { msg, .. } => {
+			acceptor.node.handle_tx_complete(node_id_initiator, msg);
+			true
+		},
+		_ => panic!("Unexpected construction message {event:?}"),
+	}
+}
+
+/// Negotiates a splice from `initiator` until the interactive transaction is constructed,
+/// returning the initiator's `splice_init` and construction messages such that the same
+/// transaction can be negotiated with `acceptor` again.
+#[cfg(test)]
+fn negotiate_recorded_splice<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	contribution: SpliceContribution,
+) -> (msgs::SpliceInit, Vec<MessageSendEvent>) {
+	let node_id_acceptor = acceptor.node.get_our_node_id();
+	let node_id_initiator = initiator.node.get_our_node_id();
+	initiator
+		.node
+		.splice_channel(
+			&channel_id,
+			&node_id_acceptor,
+			contribution,
+			FEERATE_FLOOR_SATS_PER_KW,
+			None,
+		)
+		.unwrap();
+
+	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, node_id_acceptor);
+	acceptor.node.handle_stfu(node_id_initiator, &stfu);
+	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
+	initiator.node.handle_stfu(node_id_acceptor, &stfu);
+	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
+	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
+	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
+
+	let mut construction_msgs = Vec::new();
+	loop {
+		let mut events = initiator.node.get_and_clear_pending_msg_events();
+		let event = events.remove(0);
+		let done = deliver_construction_msg(acceptor, node_id_initiator, &event);
+		construction_msgs.push(event);
+		if done {
+			// The initiator sends its initial `commitment_signed` along with its final
+			// `tx_complete`.
+			assert_eq!(events.len(), 1, "{events:?}");
+			assert!(matches!(events[0], MessageSendEvent::UpdateHTLCs { .. }), "{events:?}");
+			break;
+		}
+		assert!(events.is_empty(), "{events:?}");
+		let tx_complete =
+			get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		initiator.node.handle_tx_complete(node_id_acceptor, &tx_complete);
+	}
+	(splice_init, construction_msgs)
+}
+
+/// Delivers the initiator's recorded construction messages to `acceptor`, which has already
+/// agreed to negotiate a funding transaction.
+#[cfg(test)]
+fn replay_construction_msgs<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey,
+	construction_msgs: &[MessageSendEvent],
+) {
+	for event in construction_msgs {
+		if !deliver_construction_msg(acceptor, node_id_initiator, event) {
+			let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		}
+	}
+}
+
+/// Negotiates a new splice with `acceptor` from the initiator's recorded messages.
+#[cfg(test)]
+fn replay_recorded_splice<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey, splice_init: &msgs::SpliceInit,
+	construction_msgs: &[MessageSendEvent],
+) {
+	let stfu = msgs::Stfu { channel_id: splice_init.channel_id, initiator: true };
+	acceptor.node.handle_stfu(node_id_initiator, &stfu);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
+	acceptor.node.handle_splice_init(node_id_initiator, splice_init);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	replay_construction_msgs(acceptor, node_id_initiator, construction_msgs);
+}
+
+/// Has `initiator` negotiate a splice-in with `acceptor`, which signs for it, and then abandon it.
+/// Returns the initiator's `splice_init` and construction messages such that the negotiation can be
+/// repeated with `acceptor`, along with the `tx_abort` sent by the initiator.
+#[cfg(test)]
+fn negotiate_and_abandon_recorded_splice_in<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+) -> (msgs::SpliceInit, Vec<MessageSendEvent>, msgs::TxAbort) {
+	let node_id_acceptor = acceptor.node.get_our_node_id();
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let contribution = SpliceContribution::SpliceIn {
+		value: Amount::from_sat(100_000),
+		inputs: create_dual_funding_utxos_with_prev_txs(initiator, &[200_000]),
+		change_script: Some(initiator.wallet_source.get_change_script().unwrap()),
+	};
+	let (splice_init, construction_msgs) =
+		negotiate_recorded_splice(initiator, acceptor, channel_id, contribution);
+	let commitment_signed = get_htlc_update_msgs(acceptor, &node_id_initiator).commitment_signed;
+	assert_eq!(commitment_signed.len(), 1);
+	check_added_monitors(acceptor, 0);
+
+	// Abandon the negotiation instead of providing the initiator's `commitment_signed`.
+	let tx_abort = msgs::TxAbort { channel_id, data: Vec::new() };
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	let tx_abort_ack = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	initiator.node.handle_tx_abort(node_id_acceptor, &tx_abort_ack);
+	let _ = get_event!(initiator, Event::SpliceFailed);
+	let tx_abort_ack = get_event_msg!(initiator, MessageSendEvent::SendTxAbort, node_id_acceptor);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort_ack);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	(splice_init, construction_msgs, tx_abort)
+}
+
+#[test]
+fn test_abandoned_splice_txid_rejected() {
+	// A counterparty may abort a splice negotiation after receiving our initial
+	// `commitment_signed`, which no `ChannelMonitorUpdate` tracks. We must refuse to negotiate the
+	// same transaction again, as the counterparty could otherwise confirm it while holding a
+	// signed commitment transaction our `ChannelMonitor` knows nothing about.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (acceptor, initiator) = (&nodes[0], &nodes[1]);
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	let (splice_init, construction_msgs, tx_abort) =
+		negotiate_and_abandon_recorded_splice_in(initiator, acceptor, channel_id);
+
+	// Have the commitment transactions change such that the one the acceptor signed is revoked.
+	send_payment(acceptor, &[initiator], 1_000_000);
+
+	replay_recorded_splice(acceptor, node_id_initiator, &splice_init, &construction_msgs);
+	let tx_abort_reject =
+		get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	assert_eq!(
+		tx_abort_reject.data,
+		b"Negotiated transaction was already signed for in an abandoned negotiation",
+	);
+	check_added_monitors(acceptor, 0);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// Any other transaction can still be negotiated.
+	let mut other_splice_init = splice_init.clone();
+	other_splice_init.locktime += 1;
+	replay_recorded_splice(acceptor, node_id_initiator, &other_splice_init, &construction_msgs);
+	let commitment_signed = get_htlc_update_msgs(acceptor, &node_id_initiator).commitment_signed;
+	assert_eq!(commitment_signed.len(), 1);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+}
+
+#[test]
+fn test_abandoned_splice_negotiations_limit() {
+	// Each splice negotiation the counterparty aborts after receiving our initial
+	// `commitment_signed` leaves us tracking its funding transaction. Once we track
+	// `MAX_UNMONITORED_SIGNED_SPLICE_TXIDS` of them, we refuse any further negotiations initiated by
+	// the counterparty.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (acceptor, initiator) = (&nodes[0], &nodes[1]);
+	let node_id_initiator = initiator.node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	let (splice_init, construction_msgs, tx_abort) =
+		negotiate_and_abandon_recorded_splice_in(initiator, acceptor, channel_id);
+
+	// Negotiate a different transaction each time by varying its locktime.
+	let replay_with_locktime_offset = |offset: usize| {
+		let mut splice_init = splice_init.clone();
+		splice_init.locktime += offset as u32;
+		replay_recorded_splice(acceptor, node_id_initiator, &splice_init, &construction_msgs);
+	};
+	for offset in 1..MAX_UNMONITORED_SIGNED_SPLICE_TXIDS {
+		replay_with_locktime_offset(offset);
+		let _ = get_htlc_update_msgs(acceptor, &node_id_initiator);
+		acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+		let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	}
+
+	replay_with_locktime_offset(MAX_UNMONITORED_SIGNED_SPLICE_TXIDS);
+	let tx_abort_reject =
+		get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
+	assert_eq!(
+		tx_abort_reject.data,
+		b"Too many negotiations were abandoned after we signed for them"
+	);
+	check_added_monitors(acceptor, 0);
+	acceptor.node.handle_tx_abort(node_id_initiator, &tx_abort);
+	assert!(acceptor.node.get_and_clear_pending_msg_events().is_empty());
+
+	// The channel remains usable otherwise, including for splices we initiate ourselves.
+	send_payment(acceptor, &[initiator], 1_000_000);
+	let coinbase_tx = provide_anchor_reserves(&nodes);
+	let contribution = SpliceContribution::SpliceIn {
+		value: Amount::from_sat(100_000),
+		inputs: vec![FundingTxInput::new_p2wpkh(coinbase_tx, 0).unwrap()],
+		change_script: Some(acceptor.wallet_source.get_change_script().unwrap()),
+	};
+	let _ = splice_channel(acceptor, initiator, channel_id, contribution);
 }
