@@ -13240,18 +13240,27 @@ where
 		let invoice_request = builder.build_and_sign()?;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
-		self.flow.enqueue_invoice_request(
-			invoice_request.clone(), payment_id, nonce,
-			self.get_peers_for_blinded_path()
-		)?;
-
 		let retryable_invoice_request = RetryableInvoiceRequest {
 			invoice_request: invoice_request.clone(),
 			nonce,
-			needs_retry: true,
+			// Only retried once enqueued, so a request we fail to enqueue is never sent.
+			needs_retry: false,
 		};
 
-		create_pending_payment(retryable_invoice_request)
+		create_pending_payment(retryable_invoice_request)?;
+
+		match self.flow.enqueue_invoice_request(
+			invoice_request, payment_id, nonce, self.get_peers_for_blinded_path()
+		) {
+			Ok(()) => {
+				self.pending_outbound_payments.mark_invoice_request_for_retry(payment_id);
+				Ok(())
+			},
+			Err(e) => {
+				self.pending_outbound_payments.remove_awaiting_invoice(payment_id);
+				Err(e)
+			},
+		}
 	}
 
 	/// Creates a [`Bolt12Invoice`] for a [`Refund`] and enqueues it to be sent via an onion
