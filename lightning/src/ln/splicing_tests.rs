@@ -18221,6 +18221,82 @@ fn splice_abort_releases_wallet_utxos() {
 	assert_eq!(claim_selection.confirmed_utxos, first.inputs());
 }
 
+/// Delivers one of the initiator's interactive transaction construction messages to `acceptor`,
+/// returning whether it was the initiator's final `tx_complete`.
+#[cfg(test)]
+fn deliver_construction_msg<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey, event: &MessageSendEvent,
+) -> bool {
+	match event {
+		MessageSendEvent::SendTxAddInput { msg, .. } => {
+			acceptor.node.handle_tx_add_input(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxAddOutput { msg, .. } => {
+			acceptor.node.handle_tx_add_output(node_id_initiator, msg);
+			false
+		},
+		MessageSendEvent::SendTxComplete { msg, .. } => {
+			acceptor.node.handle_tx_complete(node_id_initiator, msg);
+			true
+		},
+		_ => panic!("Unexpected construction message {event:?}"),
+	}
+}
+
+/// Negotiates a splice-in from `initiator` until the interactive transaction is constructed,
+/// returning the initiator's contribution along with its `splice_init` and construction messages
+/// such that the same transaction can be negotiated with `acceptor` again.
+#[cfg(test)]
+fn negotiate_recorded_splice_in<'a, 'b, 'c, 'd>(
+	initiator: &'a Node<'b, 'c, 'd>, acceptor: &'a Node<'b, 'c, 'd>, channel_id: ChannelId,
+	value_added: Amount, feerate: FeeRate,
+) -> (FundingContribution, msgs::SpliceInit, Vec<MessageSendEvent>) {
+	let node_id_acceptor = acceptor.node.get_our_node_id();
+	let node_id_initiator = initiator.node.get_our_node_id();
+	let contribution =
+		do_initiate_splice_in_at_feerate(initiator, acceptor, channel_id, value_added, feerate);
+
+	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, node_id_acceptor);
+	acceptor.node.handle_stfu(node_id_initiator, &stfu);
+	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
+	initiator.node.handle_stfu(node_id_acceptor, &stfu);
+	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
+	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
+	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
+	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
+
+	let mut construction_msgs = Vec::new();
+	loop {
+		let mut events = initiator.node.get_and_clear_pending_msg_events();
+		assert_eq!(events.len(), 1, "{events:?}");
+		let event = events.remove(0);
+		let done = deliver_construction_msg(acceptor, node_id_initiator, &event);
+		construction_msgs.push(event);
+		if done {
+			break;
+		}
+		let tx_complete =
+			get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		initiator.node.handle_tx_complete(node_id_acceptor, &tx_complete);
+	}
+	(contribution, splice_init, construction_msgs)
+}
+
+/// Delivers the initiator's recorded construction messages to `acceptor`, which has already
+/// agreed to negotiate a funding transaction.
+#[cfg(test)]
+fn replay_construction_msgs<'a, 'b, 'c>(
+	acceptor: &Node<'a, 'b, 'c>, node_id_initiator: PublicKey,
+	construction_msgs: &[MessageSendEvent],
+) {
+	for event in construction_msgs {
+		if !deliver_construction_msg(acceptor, node_id_initiator, event) {
+			let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
+		}
+	}
+}
+
 #[test]
 fn test_splice_rbf_duplicate_txid_rejected() {
 	// A counterparty replaying an earlier negotiation behind a `tx_init_rbf` reconstructs a
@@ -18241,48 +18317,8 @@ fn test_splice_rbf_duplicate_txid_rejected() {
 	provide_utxo_reserves(&nodes, 2, added_value * 2);
 	let feerate = 1000;
 	let funding_feerate = FeeRate::from_sat_per_kwu(feerate as u64);
-	do_initiate_splice_in_at_feerate(initiator, acceptor, channel_id, added_value, funding_feerate);
-
-	let stfu = get_event_msg!(initiator, MessageSendEvent::SendStfu, node_id_acceptor);
-	acceptor.node.handle_stfu(node_id_initiator, &stfu);
-	let stfu = get_event_msg!(acceptor, MessageSendEvent::SendStfu, node_id_initiator);
-	initiator.node.handle_stfu(node_id_acceptor, &stfu);
-	let splice_init = get_event_msg!(initiator, MessageSendEvent::SendSpliceInit, node_id_acceptor);
-	acceptor.node.handle_splice_init(node_id_initiator, &splice_init);
-	let splice_ack = get_event_msg!(acceptor, MessageSendEvent::SendSpliceAck, node_id_initiator);
-	initiator.node.handle_splice_ack(node_id_acceptor, &splice_ack);
-
-	// Returns whether the message was the initiator's final `tx_complete`.
-	let deliver_construction_msg = |event: &MessageSendEvent| match event {
-		MessageSendEvent::SendTxAddInput { msg, .. } => {
-			acceptor.node.handle_tx_add_input(node_id_initiator, msg);
-			false
-		},
-		MessageSendEvent::SendTxAddOutput { msg, .. } => {
-			acceptor.node.handle_tx_add_output(node_id_initiator, msg);
-			false
-		},
-		MessageSendEvent::SendTxComplete { msg, .. } => {
-			acceptor.node.handle_tx_complete(node_id_initiator, msg);
-			true
-		},
-		_ => panic!("Unexpected construction message {event:?}"),
-	};
-
-	let mut construction_msgs = Vec::new();
-	loop {
-		let mut events = initiator.node.get_and_clear_pending_msg_events();
-		assert_eq!(events.len(), 1, "{events:?}");
-		let event = events.remove(0);
-		let done = deliver_construction_msg(&event);
-		construction_msgs.push(event);
-		if done {
-			break;
-		}
-		let tx_complete =
-			get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
-		initiator.node.handle_tx_complete(node_id_acceptor, &tx_complete);
-	}
+	let (_, splice_init, construction_msgs) =
+		negotiate_recorded_splice_in(initiator, acceptor, channel_id, added_value, funding_feerate);
 	let (splice_tx, splice_locked) =
 		sign_interactive_funding_tx(SignInteractiveFundingTxArgs::new(initiator, acceptor));
 	assert!(splice_locked.is_none());
@@ -18300,11 +18336,7 @@ fn test_splice_rbf_duplicate_txid_rejected() {
 	};
 	acceptor.node.handle_tx_init_rbf(node_id_initiator, &tx_init_rbf);
 	let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxAckRbf, node_id_initiator);
-	for event in &construction_msgs {
-		if !deliver_construction_msg(event) {
-			let _ = get_event_msg!(acceptor, MessageSendEvent::SendTxComplete, node_id_initiator);
-		}
-	}
+	replay_construction_msgs(acceptor, node_id_initiator, &construction_msgs);
 
 	let tx_abort = get_event_msg!(acceptor, MessageSendEvent::SendTxAbort, node_id_initiator);
 	assert_eq!(
