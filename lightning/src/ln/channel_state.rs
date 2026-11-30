@@ -686,7 +686,7 @@ impl ChannelDetails {
 			inbound_htlc_minimum_msat: Some(context.get_holder_htlc_minimum_msat()),
 			inbound_htlc_maximum_msat: context.get_holder_htlc_maximum_msat(funding),
 			config: Some(context.config()),
-			channel_shutdown_state: Some(context.shutdown_state()),
+			channel_shutdown_state: Some(channel.shutdown_state()),
 			pending_inbound_htlcs: context.get_pending_inbound_htlc_details(funding),
 			pending_outbound_htlcs: context.get_pending_outbound_htlc_details(funding),
 			current_dust_exposure_msat: Some(balance.dust_exposure_msat),
@@ -973,7 +973,8 @@ pub enum ChannelShutdownState {
 	/// Local node has sent a shutdown message for this channel.
 	ShutdownInitiated,
 	/// Shutdown message exchanges have concluded and the channels are in the midst of
-	/// resolving all existing open HTLCs before closing can continue.
+	/// resolving all existing open HTLCs, or waiting for any pending splice to complete,
+	/// before closing can continue.
 	ResolvingHTLCs,
 	/// All HTLCs have been resolved, nodes are currently negotiating channel close onchain fee rates.
 	NegotiatingClosingFee,

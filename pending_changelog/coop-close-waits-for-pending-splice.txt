@@ -1,0 +1,3 @@
+## Bug Fixes
+ * Cooperative closes now wait for a pending splice to lock rather than broadcasting a closing
+   transaction that double-spends the splice transaction.
