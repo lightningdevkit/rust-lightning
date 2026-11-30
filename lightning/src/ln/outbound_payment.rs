@@ -2244,7 +2244,7 @@ impl OutboundPayments {
 		match pending_outbounds.entry(payment_id) {
 			hash_map::Entry::Occupied(_) => Err(()),
 			hash_map::Entry::Vacant(entry) => {
-				if retryable_invoice_request.is_some() {
+				if retryable_invoice_request.as_ref().is_some_and(|invreq| invreq.needs_retry) {
 					self.awaiting_invoice.store(true, Ordering::Release);
 				}
 				entry.insert(PendingOutboundPayment::AwaitingInvoice {
@@ -2256,6 +2256,27 @@ impl OutboundPayments {
 
 				Ok(())
 			},
+		}
+	}
+
+	pub(super) fn mark_invoice_request_for_retry(&self, payment_id: PaymentId) {
+		let mut pending_outbounds = self.pending_outbound_payments.lock().unwrap();
+		if let Some(PendingOutboundPayment::AwaitingInvoice {
+			retryable_invoice_request: Some(invreq),
+			..
+		}) = pending_outbounds.get_mut(&payment_id)
+		{
+			invreq.needs_retry = true;
+			self.awaiting_invoice.store(true, Ordering::Release);
+		}
+	}
+
+	pub(super) fn remove_awaiting_invoice(&self, payment_id: PaymentId) {
+		let mut pending_outbounds = self.pending_outbound_payments.lock().unwrap();
+		if let hash_map::Entry::Occupied(entry) = pending_outbounds.entry(payment_id) {
+			if let PendingOutboundPayment::AwaitingInvoice { .. } = entry.get() {
+				entry.remove();
+			}
 		}
 	}
 

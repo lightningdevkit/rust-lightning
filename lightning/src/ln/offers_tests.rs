@@ -1994,7 +1994,7 @@ fn fails_creating_or_paying_for_offer_without_connected_peers() {
 		Err(e) => assert_eq!(e, Bolt12SemanticError::MissingPaths),
 	}
 
-	assert!(nodes[0].node.list_recent_payments().is_empty());
+	assert!(david.node.list_recent_payments().is_empty());
 
 	let mut args = ReconnectArgs::new(charlie, david);
 	args.send_channel_ready = (true, true);
@@ -2149,7 +2149,7 @@ fn fails_creating_invoice_request_without_blinded_reply_path() {
 		Err(e) => assert_eq!(e, Bolt12SemanticError::MissingPaths),
 	}
 
-	assert!(nodes[0].node.list_recent_payments().is_empty());
+	assert!(david.node.list_recent_payments().is_empty());
 }
 
 #[test]
@@ -2286,6 +2286,64 @@ fn fails_creating_invoice_request_with_duplicate_payment_id() {
 	}
 
 	expect_recent_payment!(david, RecentPaymentDetails::AwaitingInvoice, payment_id);
+}
+
+/// Checks that an invoice request rejected for a duplicate payment id is never sent, so the
+/// recipient can't answer it in place of the original request.
+#[test]
+fn does_not_send_invoice_request_with_duplicate_payment_id() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 10_000_000, 1_000_000_000);
+
+	let alice = &nodes[0];
+	let alice_id = alice.node.get_our_node_id();
+	let bob = &nodes[1];
+	let bob_id = bob.node.get_our_node_id();
+
+	let offer = alice.node
+		.create_offer_builder().unwrap()
+		.amount_msats(10_000_000)
+		.build().unwrap();
+
+	let payment_id = PaymentId([1; 32]);
+	bob.node.pay_for_offer(&offer, None, payment_id, Default::default()).unwrap();
+	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).unwrap();
+
+	match bob.node.pay_for_offer(&offer, Some(100_000_000), payment_id, Default::default()) {
+		Ok(_) => panic!("Expected error"),
+		Err(e) => assert_eq!(e, Bolt12SemanticError::DuplicatePaymentId),
+	}
+	assert!(bob.onion_messenger.next_onion_message_for_peer(alice_id).is_none());
+	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
+
+	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
+	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
+		offer_id: offer.id(),
+		invoice_request: PayerFields {
+			payer_signing_pubkey: invoice_request.payer_signing_pubkey(),
+			quantity: None,
+			payer_note_truncated: None,
+			human_readable_name: None,
+		},
+		payment_metadata: None,
+	});
+
+	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).unwrap();
+	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+
+	let (invoice, _) = extract_invoice(bob, &onion_message);
+	assert_eq!(invoice.amount_msats(), 10_000_000);
+
+	route_bolt12_payment(bob, &[alice], &invoice);
+	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
+
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
 #[test]
