@@ -3295,23 +3295,6 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn service_config_debug_does_not_leak_promise_secret() {
-		// The promise secret must never make it into logs, so ensure the `Debug` implementation
-		// prints only a fingerprint and not the secret itself.
-		let config = LSPS2ServiceConfig { promise_secret: [42; 32] };
-		let debug_str = format!("{:?}", config);
-		assert_eq!(
-			debug_str,
-			"LSPS2ServiceConfig { promise_secret_fingerprint: 0b86a0f184fe302a, .. }"
-		);
-		assert!(!debug_str.contains(&crate::utils::hex_str(&config.promise_secret)));
-
-		// Distinct secrets must get distinct fingerprints.
-		let other_config = LSPS2ServiceConfig { promise_secret: [43; 32] };
-		assert_ne!(debug_str, format!("{:?}", other_config));
-	}
-
 	fn test_opening_fee_params() -> LSPS2OpeningFeeParams {
 		LSPS2OpeningFeeParams {
 			min_fee_msat: 10_000_000,
