@@ -1765,7 +1765,7 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(34, channel_monitor.alternative_funding_confirmed, option),
 		(35, channel_monitor.is_manual_broadcast, required),
 		(37, channel_monitor.funding_seen_onchain, required),
-		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.4
+		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 	});
 
 	Ok(())
@@ -6821,7 +6821,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(34, alternative_funding_confirmed, option),
 			(35, is_manual_broadcast, (default_value, false)),
 			(37, funding_seen_onchain, (default_value, true)),
-			(49, funding_spend_confirmed_height, option), // Added in 0.4
+			(49, funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 		});
 		// Note that `payment_preimages_with_info` was added (and is always written) in LDK 0.1, so
 		// we can use it to determine if this monitor was last written by LDK 0.1 or later.
