@@ -6184,7 +6184,8 @@ impl<
 	/// Pays a [`Bolt11Invoice`] associated with the `payment_id`. See [`Self::send_payment`] for more info.
 	///
 	/// # Payment Id
-	/// The invoice's `payment_hash().0` serves as a reliable choice for the `payment_id`. See
+	/// The `payment_id` should be a value which uniquely identifies this specific payment, as a
+	/// [`PaymentId`] must not be reused after an [`Event::PaymentSent`]. See
 	/// [Avoiding Duplicate Payments] for when a `payment_id` may be reused.
 	///
 	/// # Handling Invoice Amounts
