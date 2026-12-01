@@ -8353,6 +8353,183 @@ fn test_stale_contribution_rejected_after_splice_locked() {
 }
 
 #[test]
+fn test_queued_contribution_retried_after_fresh_splice_fails_post_lock() {
+	// A contribution queued behind a pending splice starts a fresh splice once that splice locks
+	// in, spending a new funding outpoint. It is bound to that new outpoint at the lock, so that
+	// a failure of the fresh round can be retried via `funding_contributed` rather than being
+	// rejected as stale.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	// Node 0 completes a splice-out that confirms but does not yet lock in.
+	let withdrawal = TxOut {
+		value: Amount::from_sat(20_000),
+		script_pubkey: nodes[1].wallet_source.get_change_script().unwrap(),
+	};
+	let contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, vec![withdrawal.clone()]).unwrap();
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	assert!(splice_tx.output.contains(&withdrawal));
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+
+	// While the splice awaits lock-in, node 0 queues another splice-out behind it. It cannot RBF
+	// the confirmed candidate, so the queued contribution waits for the lock.
+	let second_withdrawal = TxOut {
+		value: Amount::from_sat(10_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	};
+	let queued_contribution = build_splice_out_contribution(
+		&nodes[0],
+		&nodes[1],
+		channel_id,
+		vec![second_withdrawal.clone()],
+	)
+	.unwrap();
+	nodes[0].node.funding_contributed(&channel_id, &node_id_1, queued_contribution, None).unwrap();
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// The splice locks in, and the queued contribution starts a fresh splice against the new
+	// funding outpoint, which the peer aborts.
+	let SpliceLockedResult { stfu, .. } =
+		lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+	let stfu_init = match stfu.expect("queued splice should restart after promotion") {
+		MessageSendEvent::SendStfu { msg, .. } => msg,
+		other => panic!("Expected SendStfu, got {other:?}"),
+	};
+	nodes[1].node.handle_stfu(node_id_0, &stfu_init);
+	let stfu_ack = get_event_msg!(nodes[1], MessageSendEvent::SendStfu, node_id_0);
+	nodes[0].node.handle_stfu(node_id_1, &stfu_ack);
+	let splice_init = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceInit, node_id_1);
+	nodes[1].node.handle_splice_init(node_id_0, &splice_init);
+	let tx_abort = msgs::TxAbort { channel_id, data: Vec::new() };
+	nodes[0].node.handle_tx_abort(node_id_1, &tx_abort);
+	let events = nodes[0].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(matches!(&events[0], Event::DiscardFunding { .. }));
+	let failed_contribution = match &events[1] {
+		Event::SpliceNegotiationFailed {
+			channel_id: failed_channel_id,
+			reason,
+			contribution,
+			..
+		} => {
+			assert_eq!(failed_channel_id, &channel_id);
+			assert_eq!(
+				*reason,
+				NegotiationFailureReason::CounterpartyAborted {
+					msg: UntrustedString(String::new())
+				},
+			);
+			contribution.as_ref().unwrap().contribution().clone()
+		},
+		other => panic!("Expected SpliceNegotiationFailed, got {other:?}"),
+	};
+	// The failure released what the queued splice-out reserved for itself: its withdrawal.
+	assert_eq!(failed_contribution.contributed_inputs().count(), 0);
+	assert_eq!(
+		failed_contribution.contributed_outputs().collect::<Vec<_>>(),
+		vec![second_withdrawal.script_pubkey.as_script()],
+	);
+	let tx_abort = get_event_msg!(nodes[0], MessageSendEvent::SendTxAbort, node_id_1);
+	nodes[1].node.handle_tx_abort(node_id_0, &tx_abort);
+	// Node 1 also queued a splice_ack for the splice_init the abort answered.
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert!(matches!(
+		msg_events.as_slice(),
+		[MessageSendEvent::SendSpliceAck { .. }, MessageSendEvent::SendTxAbort { .. }]
+	));
+
+	// The contribution handed back by the failure was bound to the newly locked funding outpoint
+	// when the queued splice-out started as a fresh round against it, so retrying it must be
+	// accepted rather than rejected as stale.
+	nodes[0].node.funding_contributed(&channel_id, &node_id_1, failed_contribution, None).unwrap();
+	assert!(matches!(
+		nodes[0].node.get_and_clear_pending_msg_events().as_slice(),
+		[MessageSendEvent::SendStfu { .. }]
+	));
+}
+
+#[test]
+fn test_peer_output_cannot_revive_stale_splice_out_rbf() {
+	// A stale splice-out fee bump must be rejected even when a later splice attempt commits to the
+	// same output scripts: the peer can copy one of our prior withdrawal scripts into its own
+	// peer-only contribution, which stores no contribution of ours. Each contribution is also
+	// bound to the funding outpoint the attempt it was built against spends, which any splice
+	// that locks in changes.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_1 = nodes[1].node.get_our_node_id();
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 100_000_000);
+
+	// Node 0 authorizes a withdrawal to a recipient controlled by its channel peer.
+	let withdrawal = TxOut {
+		value: Amount::from_sat(20_000),
+		script_pubkey: nodes[1].wallet_source.get_change_script().unwrap(),
+	};
+	let contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, vec![withdrawal.clone()]).unwrap();
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	assert!(splice_tx.output.contains(&withdrawal));
+
+	// Keep a fee bump for the withdrawal outside ChannelManager while the splice confirms. It
+	// reuses the pending splice's withdrawal, so it records it as inherited rather than reserving
+	// it.
+	let rbf_template = nodes[0].node.splice_channel(&channel_id, &node_id_1).unwrap();
+	let rbf_feerate = rbf_template.min_rbf_feerate().unwrap();
+	let stale_contribution =
+		rbf_template.with_prior_contribution(rbf_feerate, FeeRate::MAX).build().unwrap();
+	assert!(stale_contribution.inputs().is_empty());
+	assert_eq!(stale_contribution.outputs(), &[withdrawal.clone()]);
+	assert!(stale_contribution.pending_components().is_some());
+
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+	lock_splice_after_blocks(&nodes[0], &nodes[1], ANTI_REORG_DELAY - 1);
+
+	// The peer starts a different splice spending the new funding outpoint, copying only the
+	// withdrawal's script -- with a different amount -- into its own contribution.
+	let copied_output =
+		TxOut { value: Amount::from_sat(1_000), script_pubkey: withdrawal.script_pubkey.clone() };
+	let peer_contribution =
+		initiate_splice_out(&nodes[1], &nodes[0], channel_id, vec![copied_output]).unwrap();
+	let (peer_splice_tx, _) = splice_channel(&nodes[1], &nodes[0], channel_id, peer_contribution);
+	assert_ne!(splice_tx.input[0].previous_output, peer_splice_tx.input[0].previous_output);
+	assert!(nodes[0]
+		.node
+		.splice_channel(&channel_id, &node_id_1)
+		.unwrap()
+		.prior_contribution()
+		.is_none());
+
+	// The stale fee bump must not repeat the withdrawal the confirmed splice already paid. The
+	// peer-only candidate stores no contribution of ours, so the recorded withdrawal is no longer
+	// committed by us, and the fee bump's funding outpoint binding independently names the attempt
+	// that spent it.
+	assert_eq!(
+		nodes[0].node.funding_contributed(&channel_id, &node_id_1, stale_contribution, None),
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::ContributionInvalid,
+		})
+	);
+	// Nothing is discarded: the stale contribution reserved nothing itself.
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert_no_queued_splice(&nodes[0], &channel_id);
+}
+
+#[test]
 fn test_splice_pending_htlcs() {
 	let mut config = test_default_channel_config();
 	config.channel_handshake_config.announced_channel_max_inbound_htlc_value_in_flight_percentage =
@@ -10643,12 +10820,33 @@ fn test_queued_rbf_fails_if_pending_splice_promotes_before_stfu_response() {
 		[Some(&contribution), None],
 	);
 	assert!(locked.stfu.is_none());
-	assert_eq!(locked.node_a_discarded, vec![(vec![], vec![script_pubkey])]);
+	assert_eq!(locked.node_a_discarded, vec![(vec![], vec![script_pubkey.clone()])]);
 	assert!(locked.node_b_discarded.is_empty());
 
 	// Promotion fails and removes the queued RBF immediately. The promoted input and change output
 	// were inherited from the pending splice's contribution, so only the newly added output is
 	// returned in DiscardFunding.
+	assert_no_queued_splice(&nodes[0], &channel_id);
+
+	// Retrying the handed-back contribution is refused as stale: it is an RBF of the splice that
+	// just locked in, which already spent its inherited input and paid its inherited change
+	// output, so re-running it would do so a second time against the new funding outpoint.
+	assert_eq!(
+		nodes[0].node.funding_contributed(&channel_id, &node_id_1, contribution, None),
+		Err(SpliceContributionError::NegotiationFailed {
+			reason: NegotiationFailureReason::ContributionInvalid,
+		})
+	);
+	assert_eq!(
+		nodes[0].node.get_and_clear_pending_events(),
+		vec![Event::DiscardFunding {
+			channel_id,
+			funding_info: FundingInfo::Contribution {
+				inputs: vec![],
+				outputs: vec![script_pubkey.clone()],
+			},
+		}]
+	);
 	assert_no_queued_splice(&nodes[0], &channel_id);
 }
 
@@ -17194,23 +17392,13 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 }
 
 #[test]
-fn test_amended_stale_template_rejected_after_candidate_locked() {
-	do_test_contribution_from_promoted_candidate_template(true);
-}
-
-#[test]
-fn test_fresh_contribution_replacing_promoted_candidate_template() {
-	do_test_contribution_from_promoted_candidate_template(false);
-}
-
-#[cfg(test)]
-fn do_test_contribution_from_promoted_candidate_template(amend_prior: bool) {
+fn test_stale_template_contribution_rejected_after_candidate_locked() {
 	// A template taken while a splice candidate is pending starts from the candidate's
-	// contribution and is tied to it. Once the candidate locks, a contribution amending that
-	// contribution is rejected as stale even if it swapped every inherited input for a fresh one
-	// and so shares nothing with the locked splice; the refusal releases the fresh input, and the
-	// caller restarts from a fresh template. The same parts built without the prior contribution
-	// are accepted right away.
+	// contribution and is tied to it. Once the candidate locks, a contribution built from that
+	// template is rejected as stale, whether it amends the candidate's contribution or drops it:
+	// both were built against the attempt that locked, which their funding outpoint binding
+	// names, even though they spend nothing the locked splice did. The refusal releases the
+	// fresh input either way, and the caller restarts from a fresh template.
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
@@ -17255,20 +17443,32 @@ fn do_test_contribution_from_promoted_candidate_template(amend_prior: bool) {
 	);
 	let rbf_feerate = template.min_rbf_feerate().unwrap();
 
-	// Build a contribution that swaps the candidate's input for the fresh one, so it shares
-	// nothing with the candidate.
-	let builder = if amend_prior {
-		template
-			.with_prior_contribution(rbf_feerate, FeeRate::MAX)
-			.remove_input(&first_outpoint)
-			.unwrap()
-	} else {
-		template.without_prior_contribution(rbf_feerate, FeeRate::MAX)
-	};
-	let contribution = builder.add_input(second_input.clone()).unwrap().build().unwrap();
-	assert_eq!(contribution.contributed_inputs().collect::<Vec<_>>(), vec![second_outpoint]);
-	assert!(contribution.outputs().is_empty());
-	assert!(contribution.change_output().is_none());
+	// Build one contribution amending the candidate's, swapping its input for the fresh one so
+	// it shares nothing with the candidate, and one built without the prior contribution.
+	let amended_contribution = template
+		.clone()
+		.with_prior_contribution(rbf_feerate, FeeRate::MAX)
+		.remove_input(&first_outpoint)
+		.unwrap()
+		.add_input(second_input.clone())
+		.unwrap()
+		.build()
+		.unwrap();
+	assert_eq!(
+		amended_contribution.contributed_inputs().collect::<Vec<_>>(),
+		vec![second_outpoint]
+	);
+	assert!(amended_contribution.outputs().is_empty());
+	assert!(amended_contribution.change_output().is_none());
+	let fresh_contribution = template
+		.without_prior_contribution(rbf_feerate, FeeRate::MAX)
+		.add_input(second_input.clone())
+		.unwrap()
+		.build()
+		.unwrap();
+	assert_eq!(fresh_contribution.contributed_inputs().collect::<Vec<_>>(), vec![second_outpoint]);
+	assert!(fresh_contribution.outputs().is_empty());
+	assert!(fresh_contribution.change_output().is_none());
 
 	// The candidate confirms and locks, spending only its own input.
 	mine_transaction(&nodes[0], &splice_tx);
@@ -17278,10 +17478,10 @@ fn do_test_contribution_from_promoted_candidate_template(amend_prior: bool) {
 	assert!(locked.node_a_discarded.is_empty());
 	assert!(locked.node_b_discarded.is_empty());
 
-	let contribution = if amend_prior {
-		// The candidate the template started from is no longer pending, so the contribution is
-		// rejected as stale although it spends nothing the locked splice did. Only its fresh input
-		// is released.
+	// The candidate the template started from is no longer pending, so both contributions are
+	// rejected as stale although they spend nothing the locked splice did. Only the fresh input
+	// is released either way.
+	for contribution in [amended_contribution, fresh_contribution] {
 		assert_eq!(
 			nodes[0].node.funding_contributed(&channel_id, &node_id_1, contribution, None),
 			Err(SpliceContributionError::NegotiationFailed {
@@ -17301,20 +17501,18 @@ fn do_test_contribution_from_promoted_candidate_template(amend_prior: bool) {
 			},
 			other => panic!("Expected DiscardFunding, got {other:?}"),
 		}
+	}
 
-		// Restarting from a fresh template, the released input is accepted.
-		nodes[0]
-			.node
-			.splice_channel(&channel_id, &node_id_1)
-			.unwrap()
-			.without_prior_contribution(floor_feerate, FeeRate::MAX)
-			.add_input(second_input)
-			.unwrap()
-			.build()
-			.unwrap()
-	} else {
-		contribution
-	};
+	// Restarting from a fresh template, the released input is accepted.
+	let contribution = nodes[0]
+		.node
+		.splice_channel(&channel_id, &node_id_1)
+		.unwrap()
+		.without_prior_contribution(floor_feerate, FeeRate::MAX)
+		.add_input(second_input)
+		.unwrap()
+		.build()
+		.unwrap();
 
 	// The contribution spends only the fresh input, which no splice has used, so it is accepted
 	// and starts a fresh splice.

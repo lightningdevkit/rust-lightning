@@ -135,7 +135,8 @@ impl FailedSpliceContribution {
 	}
 
 	/// The funding contribution from the failed negotiation round. This can be fed back to
-	/// [`ChannelManager::funding_contributed`] to retry with the same parameters. Alternatively,
+	/// [`ChannelManager::funding_contributed`] to retry with the same parameters, unless it was an
+	/// attempt to RBF a splice that has since confirmed, which is refused as stale. Alternatively,
 	/// call [`ChannelManager::splice_channel`] to obtain a fresh [`FundingTemplate`] and build a
 	/// new contribution.
 	///

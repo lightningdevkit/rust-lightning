@@ -7328,8 +7328,20 @@ impl<
 	/// pending splice attempt that contribution belongs to. It is rejected as stale, with
 	/// [`ContributionInvalid`], once that attempt has been resolved, whether it failed, releasing
 	/// its funding, or locked, spending it -- even if the contribution kept none of the attempt's
-	/// inputs and outputs. The channel's splice state has changed since the template was
-	/// obtained, so build a new contribution from a fresh template in that case.
+	/// inputs and outputs.
+	///
+	/// Every contribution is also bound to the funding outpoint the attempt it was built against
+	/// spends, whether or not it inherited anything. It is rejected as stale, with
+	/// [`ContributionInvalid`], once a splice locks in and the channel spends a different
+	/// outpoint: the channel's splice state has changed since the template was obtained, so build
+	/// a new contribution from a fresh template in that case. A contribution queued behind the
+	/// splice that locked in is the one exception -- it is re-bound to the new funding outpoint,
+	/// whether it survives the lock or fails for reusing something the locked transaction spends,
+	/// so retrying it runs as a fresh splice against it. This does not extend to what the
+	/// contribution inherited from the attempt that locked in: a queued RBF that fails for
+	/// reusing something the locked transaction spends keeps its original binding while its
+	/// record still names inherited parts the locked transaction consumed, as retrying it would
+	/// spend or pay those a second time.
 	///
 	/// [`ChannelUnavailable`]: SpliceContributionError::ChannelUnavailable
 	/// [`ContributionPending`]: SpliceContributionError::ContributionPending
