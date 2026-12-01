@@ -1800,7 +1800,7 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(41, channel_monitor.funding.contribution, option),
 		(43, channel_monitor.funding_tx_confirmed_in, option),
 		(45, alternative_funding_confirmed_block, option),
-		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3
+		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 	});
 
 	Ok(())
@@ -7067,7 +7067,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(41, current_funding_contribution, option),
 			(43, funding_tx_confirmed_in, option),
 			(45, alternative_funding_confirmed_block, option),
-			(49, funding_spend_confirmed_height, option), // Added in 0.3
+			(49, funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 		});
 		if let Some(previous_blocks) = best_block_previous_blocks {
 			best_block.previous_blocks = previous_blocks;
