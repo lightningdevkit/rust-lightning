@@ -12,14 +12,21 @@
    only be reused to retry the same payment for the same amount (#5635).
 
 ## Bug Fixes
+ * A reorg immediately after force-closure or learning the preimage for an HTLC
+   on a force-closed channel can no longer cause `ChannelMonitor` to stop
+   broadcasting and fee-bumping its claim (#5745).
  * Payments for large values or for BOLT 12 invoices over very long routes are
    now failed earlier to avoid infinite retries (#5287).
  * Reused `channel_id`s no longer result in closed channel balances missing
    from `ChainMonitor::get_claimable_balances` (#5675).
+ * Concurrent retries of a payment while a second payment is sent can no longer
+   overpay or exceed `max_total_routing_fee_msat` in rare cases (#5408).
  * A crash while `MonitorUpdatingPersister` archives a `ChannelMonitor` can no
    longer result in a stale `ChannelMonitor` being loaded on restart (#5577).
  * `ChannelMonitor`s for inbound channels with non-zero `push_msat` value
    which are never funded are now properly archived (#5669).
+ * When loading a stale `ChannelManager`, just-forwarded or -sent HTLCs will no
+   longer be spuriously failed-back/failed in rare cases (#5741).
  * Unanswered pending LSPS2 requests are now properly cleaned up on peer
    disconnection, ensuring further messages are properly handled (#5672).
  * The LSPS2 service now waits for all parts of a fixed-size payment before
@@ -27,9 +34,11 @@
    payment in some cases (#5721).
  * `OnionMessenger` now reserves some buffer space for connected peers, ensuring
    peers awaiting connection can't use all the available buffer space (#5644).
+ * Peers which send a second `update_fee` before an earlier `update_fee` is
+   fully committed no longer risk spurious force-closure (#5731).
 
-Thanks to Project Loupe, Anthropic's OSS Scanner, and Martin Saposnic for
-reporting issues fixed in this release, some of them duplicatively.
+Thanks to Project Loupe, Anthropic's OSS Scanner, Martin Saposnic, and Erick
+Cestari for reporting issues fixed in this release, some of them duplicatively.
 
 
 # 0.2.8 - Nov 10, 2026 - "Rising Tide"
