@@ -8491,7 +8491,7 @@ fn test_peer_output_cannot_revive_stale_splice_out_rbf() {
 	let stale_contribution =
 		rbf_template.with_prior_contribution(rbf_feerate, FeeRate::MAX).build().unwrap();
 	assert!(stale_contribution.inputs().is_empty());
-	assert_eq!(stale_contribution.outputs(), &[withdrawal.clone()]);
+	assert_eq!(stale_contribution.outputs(), std::slice::from_ref(&withdrawal));
 	assert!(stale_contribution.pending_components().is_some());
 
 	mine_transaction(&nodes[0], &splice_tx);

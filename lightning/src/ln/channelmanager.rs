@@ -23450,7 +23450,7 @@ pub mod bench {
 			_ => panic!("Unexpected event"),
 		}
 
-		assert_eq!(&tx_broadcaster.txn_broadcasted.lock().unwrap()[..], &[tx.clone()]);
+		assert_eq!(&tx_broadcaster.txn_broadcasted.lock().unwrap()[..], std::slice::from_ref(&tx));
 
 		let block = create_dummy_block(BlockLocator::from_network(network).block_hash, 42, vec![tx]);
 		Listen::block_connected(&node_a, &block, 1);
