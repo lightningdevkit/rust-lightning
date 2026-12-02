@@ -8,7 +8,7 @@ use common::{
 	LSPSNodesWithPayer, LiquidityNode,
 };
 
-use lightning::events::{ClosureReason, Event, HTLCHandlingFailureType};
+use lightning::events::{ClosureReason, Event, HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::get_event_msg;
 use lightning::ln::channelmanager::{
 	OptionalBolt11PaymentParams, PaymentId, TrustedChannelFeatures,
@@ -16,6 +16,7 @@ use lightning::ln::channelmanager::{
 use lightning::ln::functional_test_utils::*;
 use lightning::ln::msgs::BaseMessageHandler;
 use lightning::ln::msgs::ChannelMessageHandler;
+use lightning::ln::msgs::Init;
 use lightning::ln::msgs::MessageSendEvent;
 use lightning::ln::types::ChannelId;
 
@@ -3144,7 +3145,9 @@ fn client_trusts_lsp_end_to_end_test() {
 		} => {
 			assert_eq!(prev_htlcs[0].node_id, Some(payer_node_id));
 			assert_eq!(next_htlcs[0].node_id, Some(client_node_id));
-			service_handler.payment_forwarded(channel_id, skimmed_fee_msat.unwrap_or(0)).unwrap();
+			service_handler
+				.payment_forwarded(channel_id, skimmed_fee_msat.unwrap_or(0), prev_htlcs)
+				.unwrap();
 			Some(total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap())
 		},
 		_ => panic!("Expected PaymentForwarded event, got: {:?}", service_events[0]),
@@ -3372,33 +3375,12 @@ fn failed_fee_payment_forward_releases_held_htlcs() {
 	};
 }
 
-/// When a payment reaches us in several parts, the opening fee is skimmed across all of them and
-/// every part is reported as forwarded with its own share of the fee. In the `client_trusts_lsp`
-/// model the funding transaction must be broadcast once those shares add up to the fee.
-#[test]
-fn client_trusts_lsp_fee_collected_across_payment_parts() {
-	let chanmon_cfgs = create_chanmon_cfgs(3);
-	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
-	let mut service_node_config = test_default_channel_config();
-	service_node_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
-	// Keep each payer channel from carrying the whole payment, so that it is split.
-	service_node_config
-		.channel_handshake_config
-		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
-	service_node_config
-		.channel_handshake_config
-		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
-
-	let mut client_node_config = test_default_channel_config();
-	client_node_config.channel_config.accept_underpaying_htlcs = true;
-
-	let node_chanmgrs = create_node_chanmgrs(
-		3,
-		&node_cfgs,
-		&[Some(service_node_config), Some(client_node_config), None],
-	);
-	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
-	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+/// Has the payer pay for a JIT channel in two parts, each of which is too small to pay the whole
+/// opening fee, and forwards them to the client. Returns the JIT channel's ID and its funding
+/// transaction, as well as the preimage with which the client may claim the payment.
+fn forward_split_jit_payment(
+	lsps_nodes: &LSPSNodesWithPayer<'_, '_, '_>, promise_secret: [u8; 32], fee_base_msat: u64,
+) -> (ChannelId, bitcoin::Transaction, PaymentPreimage) {
 	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
 
 	let payer_node_id = payer_node.node.get_our_node_id();
@@ -3414,7 +3396,6 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 	let user_channel_id = 42;
 	let cltv_expiry_delta: u32 = 144;
 	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat = 10_000;
 
 	execute_lsps2_dance(
 		&service_node,
@@ -3543,6 +3524,46 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 		other => panic!("Expected PaymentClaimable event on client, got: {:?}", other),
 	};
 
+	(channel_id, funding_tx, preimage)
+}
+
+/// When a payment reaches us in several parts, the opening fee is skimmed across all of them and
+/// every part is reported as forwarded with its own share of the fee. In the `client_trusts_lsp`
+/// model the funding transaction must be broadcast once those shares add up to the fee.
+#[test]
+fn client_trusts_lsp_fee_collected_across_payment_parts() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut service_node_config = test_default_channel_config();
+	service_node_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+	// Keep each payer channel from carrying the whole payment, so that it is split.
+	service_node_config
+		.channel_handshake_config
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
+	service_node_config
+		.channel_handshake_config
+		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
+
+	let mut client_node_config = test_default_channel_config();
+	client_node_config.channel_config.accept_underpaying_htlcs = true;
+
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(service_node_config), Some(client_node_config), None],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
+
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	let fee_base_msat = 10_000;
+	let (channel_id, funding_tx, preimage) =
+		forward_split_jit_payment(&lsps_nodes, promise_secret, fee_base_msat);
+
 	// The client claims, and we learn of the preimage for both parts. The client only releases
 	// the second fulfill once the first commitment update completed, so relay messages between
 	// the two until they settle. Messages towards the payer are not needed here.
@@ -3603,27 +3624,32 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 	assert_eq!(num_fulfills, 2);
 
 	// Each part is reported as forwarded on its own, carrying only its share of the fee.
-	let skims: Vec<u64> = service_node
+	let forwards: Vec<(u64, Vec<InboundHTLCLocator>)> = service_node
 		.inner
 		.node
 		.get_and_clear_pending_events()
 		.into_iter()
 		.filter_map(|ev| match ev {
-			Event::PaymentForwarded { skimmed_fee_msat, .. } => Some(skimmed_fee_msat.unwrap()),
+			Event::PaymentForwarded { skimmed_fee_msat, prev_htlcs, .. } => {
+				Some((skimmed_fee_msat.unwrap(), prev_htlcs))
+			},
 			_ => None,
 		})
 		.collect();
-	assert_eq!(skims.len(), 2, "Expected one PaymentForwarded event per part");
-	assert!(skims.iter().all(|skim| *skim < fee_base_msat));
-	assert_eq!(skims.iter().sum::<u64>(), fee_base_msat);
+	assert_eq!(forwards.len(), 2, "Expected one PaymentForwarded event per part");
+	assert!(forwards.iter().all(|(skim, _)| *skim < fee_base_msat));
+	assert_eq!(forwards.iter().map(|(skim, _)| *skim).sum::<u64>(), fee_base_msat);
 
 	let was_broadcast = || {
 		let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 		broadcasted.iter().any(|tx| tx.compute_txid() == funding_tx.compute_txid())
 	};
-	service_handler.payment_forwarded(channel_id, skims[0]).unwrap();
-	assert!(!was_broadcast(), "Part of the opening fee must not count as all of it");
-	service_handler.payment_forwarded(channel_id, skims[1]).unwrap();
+	// However often a part is reported, it only counts towards the fee once.
+	for _ in 0..(fee_base_msat / forwards[0].0 + 1) {
+		service_handler.payment_forwarded(channel_id, forwards[0].0, &forwards[0].1).unwrap();
+		assert!(!was_broadcast(), "Part of the opening fee must not count as all of it");
+	}
+	service_handler.payment_forwarded(channel_id, forwards[1].0, &forwards[1].1).unwrap();
 	assert!(was_broadcast(), "The opening fee was collected in full across both parts");
 
 	service_node.inner.node.get_and_clear_pending_msg_events();
@@ -3632,6 +3658,160 @@ fn client_trusts_lsp_fee_collected_across_payment_parts() {
 	service_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
 	client_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
 	payer_node.chain_monitor.added_monitors.lock().unwrap().clear();
+}
+
+/// A fulfill that was not yet committed is sent again on reconnection. If the inbound channel was
+/// closed in the meantime this has the forward reported again, which must not pay the fee twice.
+#[test]
+fn duplicate_forward_is_credited_once_after_reconnect() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let mut service_node_config = test_default_channel_config();
+	service_node_config.htlc_interception_flags = HTLCInterceptionFlags::ToInterceptSCIDs as u8;
+	// Keep each payer channel from carrying the whole payment, so that it is split.
+	service_node_config
+		.channel_handshake_config
+		.announced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
+	service_node_config
+		.channel_handshake_config
+		.unannounced_channel_max_inbound_htlc_value_in_flight_percentage = 1;
+
+	let mut client_node_config = test_default_channel_config();
+	client_node_config.channel_config.accept_underpaying_htlcs = true;
+
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(service_node_config), Some(client_node_config), None],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let (lsps_nodes, promise_secret) = setup_test_lsps2_nodes_with_payer(nodes);
+	let LSPSNodesWithPayer { ref service_node, ref client_node, ref payer_node } = lsps_nodes;
+
+	let payer_node_id = payer_node.node.get_our_node_id();
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
+
+	let fee_base_msat = 10_000;
+	let (channel_id, funding_tx, preimage) =
+		forward_split_jit_payment(&lsps_nodes, promise_secret, fee_base_msat);
+
+	let payer_channel_ids: Vec<_> =
+		payer_node.node.list_channels().into_iter().map(|chan| chan.channel_id).collect();
+	assert_eq!(payer_channel_ids.len(), 2);
+	for payer_channel_id in &payer_channel_ids {
+		service_node
+			.inner
+			.node
+			.force_close_broadcasting_latest_txn(
+				payer_channel_id,
+				&payer_node_id,
+				"closing".to_owned(),
+			)
+			.unwrap();
+	}
+	let clear_service = || {
+		service_node.inner.node.get_and_clear_pending_msg_events();
+		service_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
+	};
+	clear_service();
+	service_node.inner.node.get_and_clear_pending_events();
+
+	client_node.inner.node.claim_funds(preimage, Default::default());
+	client_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
+	client_node.inner.node.get_and_clear_pending_events();
+
+	let mut client_msgs = client_node.inner.node.get_and_clear_pending_msg_events();
+	let mut forwards = Vec::new();
+	for attempt in 0..3 {
+		let fulfill = client_msgs
+			.into_iter()
+			.find_map(|ev| match ev {
+				MessageSendEvent::UpdateHTLCs { mut updates, .. } => {
+					Some(updates.update_fulfill_htlcs.remove(0))
+				},
+				_ => None,
+			})
+			.expect("The client must send a fulfill");
+		// The accompanying commitment update never arrives.
+		service_node.inner.node.handle_update_fulfill_htlc(client_node_id, fulfill);
+		clear_service();
+		for ev in service_node.inner.node.get_and_clear_pending_events() {
+			if let Event::PaymentForwarded { skimmed_fee_msat, prev_htlcs, .. } = ev {
+				forwards.push((skimmed_fee_msat.unwrap(), prev_htlcs));
+			}
+		}
+		assert_eq!(forwards.len(), attempt + 1, "Expected the forward to be reported again");
+
+		service_node.inner.node.peer_disconnected(client_node_id);
+		client_node.inner.node.peer_disconnected(service_node_id);
+		let client_init = Init {
+			features: client_node.inner.node.init_features(),
+			networks: None,
+			remote_network_address: None,
+		};
+		let service_init = Init {
+			features: service_node.inner.node.init_features(),
+			networks: None,
+			remote_network_address: None,
+		};
+		service_node.inner.node.peer_connected(client_node_id, &client_init, true).unwrap();
+		client_node.inner.node.peer_connected(service_node_id, &service_init, false).unwrap();
+		let service_reestablish = service_node
+			.inner
+			.node
+			.get_and_clear_pending_msg_events()
+			.into_iter()
+			.find_map(|ev| match ev {
+				MessageSendEvent::SendChannelReestablish { node_id, msg }
+					if node_id == client_node_id =>
+				{
+					Some(msg)
+				},
+				_ => None,
+			})
+			.unwrap();
+		let client_reestablish = client_node
+			.inner
+			.node
+			.get_and_clear_pending_msg_events()
+			.into_iter()
+			.find_map(|ev| match ev {
+				MessageSendEvent::SendChannelReestablish { msg, .. } => Some(msg),
+				_ => None,
+			})
+			.unwrap();
+		service_node.inner.node.handle_channel_reestablish(client_node_id, &client_reestablish);
+		client_node.inner.node.handle_channel_reestablish(service_node_id, &service_reestablish);
+		clear_service();
+		client_msgs = client_node.inner.node.get_and_clear_pending_msg_events();
+	}
+
+	assert!(forwards.iter().all(|forward| forward == &forwards[0]));
+	assert!(forwards[0].0 < fee_base_msat);
+	for _ in 0..(fee_base_msat / forwards[0].0 + 1) {
+		for (skimmed_fee_msat, prev_htlcs) in &forwards {
+			service_handler.payment_forwarded(channel_id, *skimmed_fee_msat, prev_htlcs).unwrap();
+		}
+	}
+	let was_broadcast = service_node
+		.inner
+		.tx_broadcaster
+		.txn_broadcasted
+		.lock()
+		.unwrap()
+		.iter()
+		.any(|tx| tx.compute_txid() == funding_tx.compute_txid());
+	assert!(!was_broadcast, "Part of the opening fee must not count as all of it");
+
+	clear_service();
+	service_node.inner.node.get_and_clear_pending_events();
+	client_node.inner.node.get_and_clear_pending_msg_events();
+	client_node.inner.chain_monitor.added_monitors.lock().unwrap().clear();
+	payer_node.node.get_and_clear_pending_msg_events();
+	payer_node.chain_monitor.added_monitors.lock().unwrap().clear();
+	service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
 }
 
 // Checks that the negotiated `max_client_to_self_delay` carried by the `OpenChannel` event is
@@ -4199,11 +4379,13 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 
 	// Service now has PaymentForwarded. Record in JIT state but still not safe to broadcast.
 	let events = service_node.node.get_and_clear_pending_events();
-	let skimmed = match events[0].clone() {
-		Event::PaymentForwarded { skimmed_fee_msat, .. } => skimmed_fee_msat.unwrap_or(0),
+	let (skimmed, prev_htlcs) = match events[0].clone() {
+		Event::PaymentForwarded { skimmed_fee_msat, prev_htlcs, .. } => {
+			(skimmed_fee_msat.unwrap_or(0), prev_htlcs)
+		},
 		other => panic!("Expected PaymentForwarded, got {:?}", other),
 	};
-	service_handler.payment_forwarded(channel_id, skimmed).unwrap();
+	service_handler.payment_forwarded(channel_id, skimmed, &prev_htlcs).unwrap();
 
 	// Force-close the service->client channel
 	service_node
@@ -4752,7 +4934,7 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 	assert!(service_node.liquidity_manager.get_and_clear_pending_events().is_empty());
 
 	let partial_skim_msat = fee_base_msat - 1; // less than promised fee
-	service_handler.payment_forwarded(channel_id, partial_skim_msat).unwrap();
+	service_handler.payment_forwarded(channel_id, partial_skim_msat, &[]).unwrap();
 
 	let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 	assert!(broadcasted.is_empty(), "There should be no broadcasted txs yet");
@@ -4978,15 +5160,17 @@ fn client_trusts_lsp_broadcasts_despite_unforwardable_held_htlc() {
 
 	let service_events = service_node.node.get_and_clear_pending_events();
 	assert_eq!(service_events.len(), 1);
-	let (skimmed_fee_msat, total_fee_msat) = match &service_events[0] {
-		Event::PaymentForwarded { skimmed_fee_msat, total_fee_earned_msat, .. } => {
-			(skimmed_fee_msat.unwrap(), total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap())
-		},
+	let (skimmed_fee_msat, total_fee_msat, prev_htlcs) = match &service_events[0] {
+		Event::PaymentForwarded { skimmed_fee_msat, total_fee_earned_msat, prev_htlcs, .. } => (
+			skimmed_fee_msat.unwrap(),
+			total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap(),
+			prev_htlcs,
+		),
 		other => panic!("Expected PaymentForwarded event, got: {:?}", other),
 	};
 
 	// Forwarding the held HTLC fails, which is reported back to us...
-	match service_handler.payment_forwarded(channel_id, skimmed_fee_msat) {
+	match service_handler.payment_forwarded(channel_id, skimmed_fee_msat, prev_htlcs) {
 		Err(APIError::APIMisuseError { err }) => {
 			assert!(err.contains("not found"), "unexpected error: {}", err)
 		},
