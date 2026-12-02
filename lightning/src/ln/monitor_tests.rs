@@ -4043,6 +4043,114 @@ fn test_onchain_preimage_after_fail_back_before_backwards_timeout() {
 	expect_payment_sent(&nodes[0], payment_preimage, None, true, true);
 }
 
+// This test hits the `debug_assert` in `get_update_fulfill_htlc` for an HTLC which we have a
+// pending failure for in the holding cell, so it can only run with debug assertions off.
+#[cfg(not(debug_assertions))]
+#[test]
+fn test_onchain_preimage_after_fail_back_in_holding_cell() {
+	// Same as `test_onchain_preimage_after_fail_back_before_backwards_timeout`, except that the
+	// `ChannelManager` processes the queued fail-back before the preimage confirms, while the
+	// upstream peer is disconnected. The failure then sits in the upstream channel's holding cell
+	// when the preimage arrives, and we should replace it with a claim rather than sending an
+	// `update_fail_htlc` for an HTLC we hold the preimage for once the peer reconnects.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs = create_node_chanmgrs(
+		3,
+		&node_cfgs,
+		&[Some(legacy_cfg.clone()), Some(legacy_cfg.clone()), Some(legacy_cfg)],
+	);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	let chan_2 = create_announced_chan_between_nodes(&nodes, 1, 2);
+
+	// Start every node on the same block height to make reasoning about timeouts easier
+	connect_blocks(&nodes[0], 2 * CHAN_CONFIRM_DEPTH + 1 - nodes[0].best_block_info().1);
+	connect_blocks(&nodes[1], 2 * CHAN_CONFIRM_DEPTH + 1 - nodes[1].best_block_info().1);
+	connect_blocks(&nodes[2], 2 * CHAN_CONFIRM_DEPTH + 1 - nodes[2].best_block_info().1);
+
+	let (payment_preimage, payment_hash, ..) =
+		route_payment(&nodes[0], &[&nodes[1], &nodes[2]], 3_000_000);
+
+	// Force close the B<->C channel by timing out the HTLC
+	let timeout_blocks = TEST_FINAL_CLTV + LATENCY_GRACE_PERIOD_BLOCKS + 1;
+	connect_blocks(&nodes[1], timeout_blocks);
+	test_txn_broadcast(&nodes[1], &chan_2, None, HTLCType::TIMEOUT);
+	let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
+	check_closed_event(&nodes[1], 1, reason, &[node_c_id], 100_000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+
+	// Have C claim the payment and go on chain with an HTLC-Success transaction.
+	nodes[2].node.claim_funds(payment_preimage, ClaimFundsOptions::default());
+	expect_payment_claimed!(nodes[2], payment_hash, 3_000_000);
+	check_added_monitors(&nodes[2], 1);
+	let _ = get_htlc_update_msgs(&nodes[2], &node_b_id);
+
+	connect_blocks(&nodes[2], TEST_FINAL_CLTV - CLTV_CLAIM_BUFFER + 2);
+	let node_2_txn = test_txn_broadcast(&nodes[2], &chan_2, None, HTLCType::SUCCESS);
+	let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
+	check_closed_event(&nodes[2], 1, reason, &[node_b_id], 100_000);
+	check_closed_broadcast(&nodes[2], 1, true);
+	check_added_monitors(&nodes[2], 1);
+
+	// A goes offline before the A<->B HTLC gets close to expiry, so that the fail-back cannot be
+	// sent to it and has to wait in the A<->B channel's holding cell.
+	nodes[0].node.peer_disconnected(node_b_id);
+	nodes[1].node.peer_disconnected(node_a_id);
+
+	// Once the A<->B HTLC gets within LATENCY_GRACE_PERIOD_BLOCKS of expiry, B's monitor queues a
+	// failure of the HTLC upstream. This time B's `ChannelManager` processes the failure
+	// immediately, but as A is disconnected it can only be placed in the A<->B channel's holding
+	// cell.
+	let upstream_timeout_blocks = MIN_CLTV_EXPIRY_DELTA as u32 - LATENCY_GRACE_PERIOD_BLOCKS * 2;
+	connect_blocks(&nodes[1], upstream_timeout_blocks);
+	let failed_forward =
+		HTLCHandlingFailureType::Forward { node_id: Some(node_c_id), channel_id: chan_2.2 };
+	expect_and_process_pending_htlcs_and_htlc_handling_failed(&nodes[1], &[failed_forward]);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// C's commitment and HTLC-Success transactions confirm, revealing the preimage to B while the
+	// A<->B HTLC still has a few blocks left before it expires.
+	mine_transaction(&nodes[1], &node_2_txn[0]); // Commitment
+	mine_transaction(&nodes[1], &node_2_txn[1]); // HTLC success
+
+	// B learned the preimage in time, so it should claim the HTLC upstream rather than failing it.
+	let mut events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1, "{events:?}");
+	match events.pop().unwrap() {
+		ev @ Event::PaymentForwarded { .. } => {
+			expect_payment_forwarded(
+				ev,
+				&nodes[1],
+				&nodes[0],
+				&nodes[2],
+				Some(1000),
+				None,
+				false,
+				true,
+				false,
+			);
+		},
+		ev => panic!("Expected PaymentForwarded after learning the preimage on chain, got {ev:?}"),
+	}
+	check_added_monitors(&nodes[1], 1);
+
+	// A reconnects before B's next block, at which point B would otherwise force-close the
+	// A<->B channel to claim the HTLC on chain. B frees its holding cell, which should now
+	// contain a claim rather than the failure.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.pending_cell_htlc_claims.0 = 1;
+	reconnect_nodes(reconnect_args);
+	expect_payment_sent(&nodes[0], payment_preimage, None, true, true);
+}
+
 #[test]
 fn test_onchain_claim_of_offchain_claimed_htlc_balance() {
 	// Tests that if our counterparty claims an outbound HTLC off-chain (i.e. we've handled their
