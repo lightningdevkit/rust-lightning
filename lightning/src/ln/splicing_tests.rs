@@ -51,6 +51,7 @@ use crate::util::wallet_utils::{
 use crate::sync::Arc;
 
 use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::ecdsa::Signature;
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use bitcoin::transaction::Version;
 use bitcoin::SignedAmount;
@@ -6944,6 +6945,190 @@ fn do_splice_waits_for_initial_commitment_monitor_update_before_releasing_tx_sig
 	if !complete_update_while_disconnected {
 		assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 	}
+}
+
+#[test]
+fn test_splice_early_peer_tx_signatures_during_pending_monitor_update() {
+	// Test that a peer sending its `tx_signatures` before receiving ours does not trip a debug
+	// assertion while the monitor update for our initial post-splice commitment is still in
+	// flight. Because we send our `tx_signatures` first, we don't have them available when the
+	// peer's `tx_signatures` is received, and once the monitor update completes we release our
+	// `tx_signatures` and broadcast the splice transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let initiator_contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+
+	let splice_txid = if let Event::FundingTransactionReadyForSigning {
+		channel_id: event_channel_id,
+		counterparty_node_id,
+		unsigned_transaction,
+		..
+	} = get_event!(nodes[0], Event::FundingTransactionReadyForSigning)
+	{
+		assert_eq!(event_channel_id, channel_id);
+		assert_eq!(counterparty_node_id, node_id_1);
+		let splice_txid = unsigned_transaction.compute_txid();
+		let partially_signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+		nodes[0]
+			.node
+			.funding_transaction_signed(&channel_id, &node_id_1, partially_signed_tx)
+			.unwrap();
+		splice_txid
+	} else {
+		panic!("Expected FundingTransactionReadyForSigning event");
+	};
+
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+
+	// Leave the monitor update for node 1's processing of the initiator's initial
+	// `commitment_signed` pending, withholding its `tx_signatures`.
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+	// The acceptor's own initial `commitment_signed` is still sent, but its `tx_signatures` are
+	// withheld until the monitor update completes.
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::UpdateHTLCs { .. }));
+
+	// A misbehaving peer may send its `tx_signatures` before receiving ours. It contributed no
+	// inputs to the splice, so its `tx_signatures` carries no witnesses, only a shared input
+	// signature, which is not verified until the exchange completes.
+	let peer_tx_signatures = msgs::TxSignatures {
+		channel_id,
+		tx_hash: splice_txid,
+		witnesses: vec![],
+		shared_input_signature: Some(Signature::from_compact(&[1u8; 64]).unwrap()),
+	};
+	nodes[1].node.handle_tx_signatures(node_id_0, &peer_tx_signatures);
+	assert!(nodes[1].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Once the monitor update completes, we release our `tx_signatures` and broadcast the splice
+	// transaction.
+	nodes[1].chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+
+	let acceptor_tx_signatures =
+		get_event_msg!(nodes[1], MessageSendEvent::SendTxSignatures, node_id_0);
+	assert_eq!(acceptor_tx_signatures.tx_hash, splice_txid);
+
+	let txn = nodes[1].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1, "{txn:?}");
+	assert_eq!(txn[0].compute_txid(), splice_txid);
+}
+
+#[test]
+fn test_splice_async_signer_tx_signatures_during_pending_monitor_update() {
+	// Test that receiving the counterparty's `tx_signatures` while the monitor update for our
+	// initial post-splice commitment is still in flight does not trip a debug assertion when our
+	// own `tx_signatures` are not yet available because an async signer has not returned the
+	// shared input signature. Once the monitor update completes and the signer is unblocked, we
+	// release our `tx_signatures` and broadcast the splice transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, channel_id, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(1_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let initiator_contribution =
+		initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	negotiate_splice_tx(&nodes[0], &nodes[1], channel_id, initiator_contribution);
+
+	// Make the shared input signature unavailable, as with an async signer.
+	nodes[0].disable_channel_signer_op(&node_id_1, &channel_id, SignerOp::SignSpliceSharedInput);
+
+	let splice_txid = if let Event::FundingTransactionReadyForSigning {
+		channel_id: event_channel_id,
+		counterparty_node_id,
+		unsigned_transaction,
+		..
+	} = get_event!(nodes[0], Event::FundingTransactionReadyForSigning)
+	{
+		assert_eq!(event_channel_id, channel_id);
+		assert_eq!(counterparty_node_id, node_id_1);
+		let splice_txid = unsigned_transaction.compute_txid();
+		let partially_signed_tx = nodes[0].wallet_source.sign_tx(unsigned_transaction).unwrap();
+		nodes[0]
+			.node
+			.funding_transaction_signed(&channel_id, &node_id_1, partially_signed_tx)
+			.unwrap();
+		splice_txid
+	} else {
+		panic!("Expected FundingTransactionReadyForSigning event");
+	};
+
+	let initiator_commit_sig = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	nodes[1].node.handle_commitment_signed(node_id_0, &initiator_commit_sig.commitment_signed[0]);
+	check_added_monitors(&nodes[1], 1);
+
+	let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	let counterparty_commit_sig =
+		if let MessageSendEvent::UpdateHTLCs { ref updates, .. } = &msg_events[0] {
+			updates.commitment_signed[0].clone()
+		} else {
+			panic!("Expected UpdateHTLCs message");
+		};
+	let counterparty_tx_signatures =
+		if let MessageSendEvent::SendTxSignatures { ref msg, .. } = &msg_events[1] {
+			msg.clone()
+		} else {
+			panic!("Expected SendTxSignatures message");
+		};
+
+	// Leave the monitor update for node 0's processing of the acceptor's initial
+	// `commitment_signed` pending, and deliver the acceptor's `tx_signatures` while both the
+	// monitor update and the shared input signature are still pending.
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[0].node.handle_commitment_signed(node_id_1, &counterparty_commit_sig);
+	check_added_monitors(&nodes[0], 1);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	nodes[0].node.handle_tx_signatures(node_id_1, &counterparty_tx_signatures);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Complete the monitor update, then unblock the signer. The initiator releases its
+	// `tx_signatures` and broadcasts the splice transaction.
+	nodes[0].chain_monitor.complete_sole_pending_chan_update(&channel_id);
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	nodes[0].enable_channel_signer_op(&node_id_1, &channel_id, SignerOp::SignSpliceSharedInput);
+	nodes[0].node.signer_unblocked(None);
+	expect_splice_pending_event(&nodes[0], &node_id_1);
+
+	let initiator_tx_signatures =
+		get_event_msg!(nodes[0], MessageSendEvent::SendTxSignatures, node_id_1);
+	assert_eq!(initiator_tx_signatures.tx_hash, splice_txid);
+
+	let txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1, "{txn:?}");
+	assert_eq!(txn[0].compute_txid(), splice_txid);
 }
 
 #[test]
