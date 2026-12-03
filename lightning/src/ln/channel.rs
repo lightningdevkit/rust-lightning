@@ -3042,8 +3042,13 @@ where
 	/// To ensure we don't send a `closing_signed` too early, we track this state here, waiting
 	/// until we see a `commitment_signed` before doing so.
 	///
-	/// We don't bother to persist this - we anticipate this state won't last longer than a few
-	/// milliseconds, so any accidental force-closes here should be exceedingly rare.
+	/// This is also our only record that our latest holder commitment does not yet reflect an
+	/// update (including an HTLC we added) that our counterparty's `revoke_and_ack` committed,
+	/// which `is_waiting_on_peer_pending_channel_update` relies on to avoid becoming quiescent.
+	///
+	/// As our counterparty decides how long this state lasts, it must be persisted. Otherwise,
+	/// they could withhold their `commitment_signed` until we restart and have us negotiate a
+	/// splice while our holder commitment is still missing the update.
 	expecting_peer_commitment_signed: bool,
 
 	/// Either the height at which this channel was created or the height at which it was last
@@ -14958,6 +14963,8 @@ where
 		// can only read `FundingNegotiation::AwaitingSignatures` variants anyway.
 		let pending_splice =
 			self.pending_splice.as_ref().filter(|_| !self.should_reset_pending_splice_state(false));
+		let expecting_peer_commitment_signed =
+			self.context.expecting_peer_commitment_signed.then_some(());
 
 		write_tlv_fields!(writer, {
 			(0, self.context.announcement_sigs, option),
@@ -15011,6 +15018,7 @@ where
 			(65, self.quiescent_action, option), // Added in 0.2
 			(67, pending_outbound_held_htlc_flags, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags, optional_vec), // Added in 0.2
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3, backported to 0.2
 		});
 
 		Ok(())
@@ -15379,6 +15387,8 @@ where
 		let mut pending_outbound_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
 		let mut holding_cell_held_htlc_flags_opt: Option<Vec<Option<()>>> = None;
 
+		let mut expecting_peer_commitment_signed: Option<()> = None;
+
 		read_tlv_fields!(reader, {
 			(0, announcement_sigs, option),
 			(1, minimum_depth, option),
@@ -15425,6 +15435,7 @@ where
 			(65, quiescent_action, upgradable_option), // Added in 0.2
 			(67, pending_outbound_held_htlc_flags_opt, optional_vec), // Added in 0.2
 			(69, holding_cell_held_htlc_flags_opt, optional_vec), // Added in 0.2
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3, backported to 0.2
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -15761,7 +15772,7 @@ where
 				last_sent_closing_fee: None,
 				last_received_closing_sig: None,
 				pending_counterparty_closing_signed: None,
-				expecting_peer_commitment_signed: false,
+				expecting_peer_commitment_signed: expecting_peer_commitment_signed.is_some(),
 				closing_fee_limits: None,
 				target_closing_feerate_sats_per_kw,
 
