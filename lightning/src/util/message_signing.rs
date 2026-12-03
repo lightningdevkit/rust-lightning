@@ -20,9 +20,7 @@
 //! <https://lightning.readthedocs.io/lightning-signmessage.7.html>
 //! <https://api.lightning.community/#signmessage>
 
-use crate::ln::msgs::{
-	UnsignedChannelAnnouncement, UnsignedChannelUpdate, UnsignedNodeAnnouncement,
-};
+use crate::ln::msgs::{UnsignedChannelAnnouncement, UnsignedNodeAnnouncement};
 #[allow(unused)]
 use crate::prelude::*;
 use crate::util::base32;
@@ -41,11 +39,15 @@ static LN_MESSAGE_PREFIX: &[u8] = b"Lightning Signed Message:";
 ///
 /// `node_announcement` and `channel_announcement` serializations both begin with a two-byte
 /// feature vector length, which the "Li" prefix parses as a 0x4c69-byte vector, so every field
-/// that follows, including `channel_announcement`'s `chain_hash`, is caller-controlled. A
-/// `channel_update` serialization instead begins with its `chain_hash`, which would have to start
-/// with "Lightning Signed Message:" for the prefixed message to alias it; it is checked here all the
-/// same so that the refusal is structural rather than relying on no real chain's genesis hash
-/// having that prefix.
+/// that follows, including `channel_announcement`'s `chain_hash`, is caller-controlled.
+///
+/// A `channel_update` serialization is deliberately not checked. It begins with its `chain_hash`,
+/// which would have to start with "Lightning Signed Message:" for the prefixed message to alias
+/// it, and no real chain's genesis hash does. Gossip processing rejects a `channel_update` for an
+/// unknown `chain_hash` before verifying its signature, so such a signature could not be replayed.
+/// The remaining fields are fixed-width and accept nearly any value, though, so about half of all
+/// messages of 47 bytes or more are `channel_update` serializations once prefixed, and refusing to
+/// sign those would only reject legitimate messages.
 fn is_gossip_serialization(bytes: &[u8]) -> bool {
 	fn round_trips<T: LengthReadable + Writeable>(bytes: &[u8]) -> bool {
 		match T::read_from_fixed_length_buffer(&mut &bytes[..]) {
@@ -55,7 +57,6 @@ fn is_gossip_serialization(bytes: &[u8]) -> bool {
 	}
 	round_trips::<UnsignedNodeAnnouncement>(bytes)
 		|| round_trips::<UnsignedChannelAnnouncement>(bytes)
-		|| round_trips::<UnsignedChannelUpdate>(bytes)
 }
 
 fn sigrec_encode(sig_rec: RecoverableSignature) -> Vec<u8> {
@@ -209,13 +210,14 @@ mod test {
 	}
 
 	#[test]
-	fn test_sign_refuses_channel_update_serialization() {
+	fn test_sign_allows_channel_update_serialization() {
 		let one_key = SecretKey::from_slice(&ONE).unwrap();
+		let pk = PublicKey::from_secret_key(&Secp256k1::signing_only(), &one_key);
 
 		// A `channel_update` serialization begins with its `chain_hash`, so aliasing it requires
 		// the chain hash itself to start with "Lightning Signed Message:". No real chain's
-		// genesis hash does, but the check is applied all the same so that refusing to sign does
-		// not depend on that.
+		// genesis hash does, so the signature cannot be replayed as a `channel_update` signature,
+		// and the message has to be signed.
 		let mut msg = vec![0; 7]; // completes the prefix into the chain hash
 		msg.extend_from_slice(&0u64.to_be_bytes()); // short_channel_id
 		msg.extend_from_slice(&0u32.to_be_bytes()); // timestamp
@@ -227,8 +229,16 @@ mod test {
 		msg.extend_from_slice(&0u32.to_be_bytes()); // fee_proportional_millionths
 		msg.extend_from_slice(&0u64.to_be_bytes()); // htlc_maximum_msat
 
-		assert!(is_gossip_serialization(&[LN_MESSAGE_PREFIX, &msg[..]].concat()));
-		assert_eq!(sign(&msg, &one_key), Err(()));
+		// Ordinary plain text long enough to cover all of a `channel_update`'s fixed-width fields,
+		// with the required low bit of `message_flags` (byte 44 of the prefixed message, index 19
+		// here) set, has to be signed all the same.
+		let text = "Sign-in challenge #5 for alice@example.com, 30 Nov 2026".as_bytes();
+
+		for msg in [&msg[..], &text[..]] {
+			assert!(!is_gossip_serialization(&[LN_MESSAGE_PREFIX, msg].concat()));
+			let sig = sign(msg, &one_key).unwrap();
+			assert!(verify(msg, &sig, &pk));
+		}
 	}
 
 	#[test]
