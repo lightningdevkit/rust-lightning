@@ -1675,12 +1675,17 @@ pub fn exchange_open_accept_zero_conf_chan<'a, 'b, 'c, 'd>(
 	let events = receiver.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			receiver
 				.node
 				.accept_inbound_channel_from_trusted_peer(
 					&temporary_channel_id,
 					&initiator_node_id,
+					*inbound_channel_request_counter,
 					0,
 					TrustedChannelFeatures::ZeroConf,
 					None,
@@ -2194,9 +2199,20 @@ pub fn handle_and_accept_open_channel(node: &Node, counterparty_id: PublicKey, m
 	let events = node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match &events[0] {
-		Event::OpenChannelRequest { temporary_channel_id, counterparty_node_id, .. } => {
+		Event::OpenChannelRequest {
+			temporary_channel_id,
+			counterparty_node_id,
+			ref inbound_channel_request_counter,
+			..
+		} => {
 			node.node
-				.accept_inbound_channel(temporary_channel_id, counterparty_node_id, 42, None)
+				.accept_inbound_channel(
+					temporary_channel_id,
+					counterparty_node_id,
+					*inbound_channel_request_counter,
+					42,
+					None,
+				)
 				.unwrap();
 		},
 		_ => panic!("Unexpected event"),

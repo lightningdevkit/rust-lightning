@@ -9,21 +9,30 @@
 
 use alloc::vec::Vec;
 
+use lightning::events::InboundHTLCLocator;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channelmanager::InterceptId;
 use lightning_types::payment::PaymentHash;
 
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::{Hash, HashEngine};
+
 /// Holds payments with the corresponding HTLCs until it is possible to pay the fee.
 /// When the fee is successfully paid with a forwarded payment, the queue should be consumed and the
 /// remaining payments forwarded.
+///
+/// Also tracks the forwards that paid a part of the fee so far.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct PaymentQueue {
 	payments: Vec<PaymentQueueEntry>,
+	/// The forwards whose skimmed fees count towards the opening fee, including those of payments
+	/// that failed in part.
+	credited_forwards: Vec<CreditedForward>,
 }
 
 impl PaymentQueue {
 	pub(crate) fn new() -> PaymentQueue {
-		PaymentQueue { payments: Vec::new() }
+		PaymentQueue { payments: Vec::new(), credited_forwards: Vec::new() }
 	}
 
 	fn payment_status(entry: &PaymentQueueEntry) -> (u64, usize) {
@@ -69,10 +78,96 @@ impl PaymentQueue {
 	pub(crate) fn clear(&mut self) -> Vec<InterceptedHTLC> {
 		self.payments.drain(..).map(|entry| entry.htlcs).flatten().collect()
 	}
+
+	/// Returns the number of HTLCs held across all queued payments.
+	pub(crate) fn num_htlcs(&self) -> usize {
+		self.payments.iter().map(|entry| entry.htlcs.len()).sum()
+	}
+
+	/// Returns whether the HTLC with the given ID is held.
+	pub(crate) fn contains_htlc(&self, intercept_id: InterceptId) -> bool {
+		self.payments
+			.iter()
+			.any(|entry| entry.htlcs.iter().any(|htlc| htlc.intercept_id == intercept_id))
+	}
+
+	/// Drops the HTLCs for which `keep` returns `false`, discarding any payment left without
+	/// HTLCs. Returns whether anything was dropped.
+	pub(crate) fn retain_htlcs(&mut self, mut keep: impl FnMut(&InterceptedHTLC) -> bool) -> bool {
+		let mut changed = false;
+		self.payments.retain_mut(|entry| {
+			let previous_len = entry.htlcs.len();
+			entry.htlcs.retain(|htlc| keep(htlc));
+			changed |= entry.htlcs.len() != previous_len;
+			!entry.htlcs.is_empty()
+		});
+		changed
+	}
+
+	/// Credits the fee skimmed from a forward, unless the forward was credited already or can't be
+	/// identified.
+	pub(crate) fn credit_forward(
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
+	) {
+		// The same forward may be reported both with and without the fee that was skimmed from
+		// it, so a report without one must not keep the fee from being credited.
+		if skimmed_fee_msat == 0 {
+			return;
+		}
+		let Some(forward_id) = CreditedForward::forward_id(prev_htlcs) else { return };
+		if self.credited_forwards.iter().any(|forward| forward.forward_id == forward_id) {
+			return;
+		}
+		self.credited_forwards.push(CreditedForward { forward_id, skimmed_fee_msat });
+	}
+
+	/// The part of the opening fee that has been collected so far.
+	pub(crate) fn collected_fee_msat(&self) -> u64 {
+		self.credited_forwards
+			.iter()
+			.fold(0, |total, forward| total.saturating_add(forward.skimmed_fee_msat))
+	}
 }
 
 impl_writeable_tlv_based!(PaymentQueue, {
 	(0, payments, optional_vec),
+	(1, credited_forwards, optional_vec),
+});
+
+/// A forward whose skimmed fee counts towards the opening fee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreditedForward {
+	/// A hash over the inbound HTLCs of the forward, identifying it.
+	forward_id: [u8; 32],
+	skimmed_fee_msat: u64,
+}
+
+impl CreditedForward {
+	/// Returns `None` for forwards reported by events serialized by LDK versions prior to 0.3, as
+	/// these don't provide HTLC IDs.
+	fn forward_id(prev_htlcs: &[InboundHTLCLocator]) -> Option<[u8; 32]> {
+		if prev_htlcs.is_empty() {
+			return None;
+		}
+		let mut htlcs = prev_htlcs
+			.iter()
+			.map(|htlc| htlc.htlc_id.map(|htlc_id| (htlc.channel_id.0, htlc_id)))
+			.collect::<Option<Vec<_>>>()?;
+		// Trampoline forwards may have several inbound HTLCs, which identify the forward
+		// independently of the order they are reported in.
+		htlcs.sort_unstable();
+		let mut engine = Sha256::engine();
+		for (channel_id, htlc_id) in htlcs {
+			engine.input(&channel_id);
+			engine.input(&htlc_id.to_be_bytes());
+		}
+		Some(Sha256::from_engine(engine).to_byte_array())
+	}
+}
+
+impl_writeable_tlv_based!(CreditedForward, {
+	(0, forward_id, required),
+	(2, skimmed_fee_msat, required),
 });
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -168,5 +263,38 @@ mod tests {
 				payment_hash: PaymentHash([101; 32]),
 			}]
 		);
+	}
+
+	#[test]
+	fn test_retain_htlcs() {
+		let htlc = |id, hash| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: 100_000_000,
+			payment_hash: PaymentHash([hash; 32]),
+		};
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(htlc(0, 100));
+		payment_queue.add_htlc(htlc(1, 100));
+		payment_queue.add_htlc(htlc(2, 101));
+
+		// Dropping one part of a payment leaves its siblings and other payments alone.
+		assert!(payment_queue.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([0; 32])));
+		assert_eq!(payment_queue.pop_greater_than_msat(0).unwrap().htlcs, vec![htlc(1, 100)]);
+		assert_eq!(payment_queue.pop_greater_than_msat(0).unwrap().htlcs, vec![htlc(2, 101)]);
+		assert_eq!(payment_queue.pop_greater_than_msat(0), None);
+
+		// A pass that drops nothing reports no change.
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(htlc(0, 100));
+		assert!(!payment_queue.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([1; 32])));
+		assert_eq!(payment_queue.pop_greater_than_msat(0).unwrap().htlcs, vec![htlc(0, 100)]);
+
+		// A payment left without HTLCs is discarded entirely.
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(htlc(0, 100));
+		payment_queue.add_htlc(htlc(1, 101));
+		assert!(payment_queue.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([0; 32])));
+		assert_eq!(payment_queue.pop_greater_than_msat(0).unwrap().htlcs, vec![htlc(1, 101)]);
+		assert_eq!(payment_queue.pop_greater_than_msat(0), None);
 	}
 }

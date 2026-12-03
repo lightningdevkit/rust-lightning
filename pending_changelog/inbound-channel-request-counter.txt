@@ -1,0 +1,5 @@
+# API Updates
+
+ * `Event::OpenChannelRequest` has a new `inbound_channel_request_counter` field, which
+   `accept_inbound_channel` and `accept_inbound_channel_from_trusted_peer` now require
+   to be passed back verbatim, tying a response to the request the event described.

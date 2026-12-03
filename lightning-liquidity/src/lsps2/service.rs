@@ -41,7 +41,7 @@ use crate::sync::{Arc, Mutex, MutexGuard, RwLock};
 use crate::utils::async_poll::dummy_waker;
 
 use lightning::chain::chaininterface::{BroadcasterInterface, TransactionType};
-use lightning::events::HTLCHandlingFailureType;
+use lightning::events::{HTLCHandlingFailureType, InboundHTLCLocator};
 use lightning::ln::channelmanager::{AChannelManager, InterceptId};
 use lightning::ln::msgs::{ErrorAction, LightningError};
 use lightning::ln::types::ChannelId;
@@ -67,6 +67,9 @@ use crate::lsps2::msgs::{
 const MAX_PENDING_REQUESTS_PER_PEER: usize = 10;
 const MAX_TOTAL_PENDING_REQUESTS: usize = 1000;
 const MAX_TOTAL_PEERS: usize = 100000;
+/// The maximum number of intercepted HTLCs we hold for a single JIT channel while waiting for a
+/// payment to complete. HTLCs beyond this bound are failed back.
+const MAX_PENDING_HTLCS_PER_JIT_CHANNEL: usize = 50;
 
 /// Server-side configuration options for JIT channels.
 #[derive(Clone, Debug)]
@@ -325,10 +328,16 @@ impl OutboundJITChannelState {
 			} => {
 				let mut payment_queue = core::mem::take(payment_queue);
 				payment_queue.add_htlc(htlc);
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
+				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
+				{
 					let forward_payment = HTLCInterceptedAction::ForwardPayment(
 						*channel_id,
-						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+						FeePayment {
+							htlcs: entry.htlcs,
+							opening_fee_msat: opening_fee_msat
+								.saturating_sub(payment_queue.collected_fee_msat()),
+						},
 					);
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue,
@@ -354,11 +363,13 @@ impl OutboundJITChannelState {
 	}
 
 	fn channel_ready(
-		&mut self, channel_id: ChannelId,
-	) -> Result<ForwardPaymentAction, ChannelStateError> {
+		&mut self, channel_id: ChannelId, payment_size_msat: &Option<u64>,
+	) -> Result<Option<ForwardPaymentAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee_msat } => {
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
+				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
+				{
 					let forward_payment = ForwardPaymentAction(
 						channel_id,
 						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
@@ -368,12 +379,17 @@ impl OutboundJITChannelState {
 						opening_fee_msat: *opening_fee_msat,
 						channel_id,
 					};
-					Ok(forward_payment)
+					Ok(Some(forward_payment))
 				} else {
-					return Err(ChannelStateError(
-						"No forwardable payment available when moving to channel ready."
-							.to_string(),
-					));
+					// Parts can be lost while the channel is being opened. The fee is still owed
+					// and the channel is live, so keep both and wait for the payment to be
+					// completed rather than stranding it here.
+					*self = OutboundJITChannelState::PendingPayment {
+						payment_queue: core::mem::take(payment_queue),
+						opening_fee_msat: *opening_fee_msat,
+						channel_id,
+					};
+					Ok(None)
 				}
 			},
 			state => Err(ChannelStateError(format!(
@@ -383,17 +399,25 @@ impl OutboundJITChannelState {
 		}
 	}
 
-	fn htlc_handling_failed(&mut self) -> Result<Option<ForwardPaymentAction>, ChannelStateError> {
+	fn htlc_handling_failed(
+		&mut self, payment_size_msat: &Option<u64>,
+	) -> Result<Option<ForwardPaymentAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingPaymentForward {
 				payment_queue,
 				opening_fee_msat,
 				channel_id,
 			} => {
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+				let required_payment_size_msat = (*payment_size_msat).unwrap_or(*opening_fee_msat);
+				if let Some(entry) = payment_queue.pop_greater_than_msat(required_payment_size_msat)
+				{
 					let forward_payment = ForwardPaymentAction(
 						*channel_id,
-						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+						FeePayment {
+							htlcs: entry.htlcs,
+							opening_fee_msat: opening_fee_msat
+								.saturating_sub(payment_queue.collected_fee_msat()),
+						},
 					);
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue: core::mem::take(payment_queue),
@@ -434,7 +458,7 @@ impl OutboundJITChannelState {
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<Option<ForwardHTLCsAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingPaymentForward {
@@ -442,7 +466,10 @@ impl OutboundJITChannelState {
 				channel_id,
 				opening_fee_msat,
 			} => {
-				if skimmed_fee_msat >= *opening_fee_msat {
+				// The fee is skimmed across all parts of the payment, each of which is reported
+				// as forwarded on its own.
+				payment_queue.credit_forward(skimmed_fee_msat, prev_htlcs);
+				if payment_queue.collected_fee_msat() >= *opening_fee_msat {
 					let mut pq = core::mem::take(payment_queue);
 					let forward_htlcs = ForwardHTLCsAction(*channel_id, pq.clear());
 					*self = OutboundJITChannelState::PaymentForwarded { channel_id: *channel_id };
@@ -453,6 +480,21 @@ impl OutboundJITChannelState {
 						opening_fee_msat: *opening_fee_msat,
 						channel_id: *channel_id,
 					};
+					Ok(None)
+				}
+			},
+			// Parts of a payment may still be claimed after another one of its parts failed.
+			OutboundJITChannelState::PendingPayment {
+				payment_queue,
+				channel_id,
+				opening_fee_msat,
+			} => {
+				payment_queue.credit_forward(skimmed_fee_msat, prev_htlcs);
+				if payment_queue.collected_fee_msat() >= *opening_fee_msat {
+					let forward_htlcs = ForwardHTLCsAction(*channel_id, payment_queue.clear());
+					*self = OutboundJITChannelState::PaymentForwarded { channel_id: *channel_id };
+					Ok(Some(forward_htlcs))
+				} else {
 					Ok(None)
 				}
 			},
@@ -530,22 +572,51 @@ impl OutboundJITChannel {
 	}
 
 	fn htlc_handling_failed(&mut self) -> Result<Option<ForwardPaymentAction>, LightningError> {
-		let action = self.state.htlc_handling_failed()?;
+		let action = self.state.htlc_handling_failed(&self.payment_size_msat)?;
 		Ok(action)
 	}
 
 	fn channel_ready(
 		&mut self, channel_id: ChannelId,
-	) -> Result<ForwardPaymentAction, LightningError> {
-		let action = self.state.channel_ready(channel_id)?;
+	) -> Result<Option<ForwardPaymentAction>, LightningError> {
+		let action = self.state.channel_ready(channel_id, &self.payment_size_msat)?;
 		Ok(action)
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<Option<ForwardHTLCsAction>, LightningError> {
-		let action = self.state.payment_forwarded(skimmed_fee_msat)?;
+		let action = self.state.payment_forwarded(skimmed_fee_msat, prev_htlcs)?;
 		Ok(action)
+	}
+
+	/// Drops the queued HTLCs for which `keep` returns `false`, keeping the current state.
+	/// Returns whether anything was dropped.
+	fn retain_htlcs(&mut self, keep: impl FnMut(&InterceptedHTLC) -> bool) -> bool {
+		match &mut self.state {
+			OutboundJITChannelState::PendingInitialPayment { payment_queue }
+			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
+			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
+				payment_queue.retain_htlcs(keep)
+			},
+			OutboundJITChannelState::PaymentForwarded { .. } => false,
+		}
+	}
+
+	/// Returns whether the HTLC with the given ID can be held for this channel. An HTLC that is
+	/// already held can always be presented again.
+	fn can_queue_htlc(&self, intercept_id: InterceptId) -> bool {
+		match &self.state {
+			OutboundJITChannelState::PendingInitialPayment { payment_queue }
+			| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+			| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
+			| OutboundJITChannelState::PendingPayment { payment_queue, .. } => {
+				payment_queue.num_htlcs() < MAX_PENDING_HTLCS_PER_JIT_CHANNEL
+					|| payment_queue.contains_htlc(intercept_id)
+			},
+			OutboundJITChannelState::PaymentForwarded { .. } => true,
+		}
 	}
 
 	fn is_pending_initial_payment(&self) -> bool {
@@ -1004,8 +1075,9 @@ where
 	/// Will return an error if the intercept scid does not match any of the ones we gave out.
 	///
 	/// Will fail the intercepted HTLC if its `expected_outbound_amount_msat` exceeds
-	/// `inbound_amount_msat`, i.e., if the payer asked us to forward more than it delivered,
-	/// or if it declares a zero amount to forward.
+	/// `inbound_amount_msat`, i.e., if the payer asked us to forward more than it delivered, if it
+	/// declares a zero amount to forward, or if we already hold the maximum number of HTLCs for the
+	/// JIT channel.
 	///
 	/// [`Event::HTLCIntercepted`]: lightning::events::Event::HTLCIntercepted
 	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
@@ -1015,6 +1087,7 @@ where
 	) -> Result<(), APIError> {
 		let event_queue_notifier = self.pending_events.notifier();
 		let mut should_persist = None;
+		let mut forward_result = Ok(());
 
 		if let Some(counterparty_node_id) =
 			self.peer_by_intercept_scid.read().unwrap().get(&intercept_scid)
@@ -1045,6 +1118,18 @@ where
 								),
 							});
 						}
+						// Holding HTLCs costs us state and persistence for every one of them, so
+						// we bound how many a single JIT channel may accumulate. Rejecting the
+						// surplus here, like above, leaves the HTLCs we already hold alone.
+						if !jit_channel.can_queue_htlc(intercept_id) {
+							self.channel_manager.get_cm().fail_intercepted_htlc(intercept_id)?;
+							return Err(APIError::APIMisuseError {
+								err: format!(
+									"Intercepted HTLC {} exceeds the limit of {} HTLCs held for intercept scid {}; failed back",
+									intercept_id, MAX_PENDING_HTLCS_PER_JIT_CHANNEL, intercept_scid
+								),
+							});
+						}
 						should_persist = Some(*counterparty_node_id);
 						let htlc = InterceptedHTLC {
 							intercept_id,
@@ -1066,30 +1151,21 @@ where
 								event_queue_notifier.enqueue(event);
 							},
 							Ok(Some(HTLCInterceptedAction::ForwardHTLC(channel_id))) => {
-								self.channel_manager.get_cm().forward_intercepted_htlc(
-									intercept_id,
+								forward_result = self.forward_htlcs(
+									counterparty_node_id,
 									&channel_id,
-									*counterparty_node_id,
-									expected_outbound_amount_msat,
-								)?;
+									[(intercept_id, expected_outbound_amount_msat)],
+								);
 							},
 							Ok(Some(HTLCInterceptedAction::ForwardPayment(
 								channel_id,
-								FeePayment { opening_fee_msat, htlcs },
+								fee_payment,
 							))) => {
-								let amounts_to_forward_msat =
-									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat);
-
-								for (intercept_id, amount_to_forward_msat) in
-									amounts_to_forward_msat
-								{
-									self.channel_manager.get_cm().forward_intercepted_htlc(
-										intercept_id,
-										&channel_id,
-										*counterparty_node_id,
-										amount_to_forward_msat,
-									)?;
-								}
+								forward_result = self.forward_fee_payment(
+									counterparty_node_id,
+									jit_channel,
+									ForwardPaymentAction(channel_id, fee_payment),
+								);
 							},
 							Ok(None) => {},
 							Err(e) => {
@@ -1130,10 +1206,13 @@ where
 			})?;
 		}
 
-		Ok(())
+		forward_result
 	}
 
 	/// Forward [`Event::HTLCHandlingFailed`] event parameter into this function.
+	///
+	/// Will drop any HTLC that failed from the payment it belongs to, leaving the other HTLCs of
+	/// that payment, and any other payment queued on the same intercept scid, in place.
 	///
 	/// Will attempt to forward the next payment in the queue if one is present.
 	/// Will do nothing if the intercept scid does not match any of the ones we gave out
@@ -1144,6 +1223,33 @@ where
 		&self, failure_type: HTLCHandlingFailureType,
 	) -> Result<(), APIError> {
 		let mut should_persist = None;
+		let mut forward_result = Ok(());
+		// The failure names the intercept scid but not the HTLC, so only the HTLCs the channel
+		// manager no longer holds are dropped. Several payments, each split over several HTLCs,
+		// share one intercept scid, and a failure on that scid says nothing about the rest of them.
+		// The HTLC is already failed back by the time we see this, so there is nothing left for us
+		// to fail.
+		if let HTLCHandlingFailureType::InvalidForward { requested_forward_scid } = &failure_type {
+			let peer_by_intercept_scid = self.peer_by_intercept_scid.read().unwrap();
+			if let Some(counterparty_node_id) = peer_by_intercept_scid.get(requested_forward_scid) {
+				let outer_state_lock = self.per_peer_state.read().unwrap();
+				if let Some(inner_state_lock) = outer_state_lock.get(counterparty_node_id) {
+					let mut peer_state = inner_state_lock.lock().unwrap();
+					if let Some(jit_channel) = peer_state
+						.outbound_channels_by_intercept_scid
+						.get_mut(requested_forward_scid)
+					{
+						let channel_manager = self.channel_manager.get_cm();
+						if jit_channel.retain_htlcs(|htlc| {
+							channel_manager.is_intercepted_htlc_pending(htlc.intercept_id)
+						}) {
+							should_persist = Some(*counterparty_node_id);
+							peer_state.needs_persist = true;
+						}
+					}
+				}
+			}
+		}
 		if let HTLCHandlingFailureType::Forward { channel_id, .. } = failure_type {
 			let peer_by_channel_id = self.peer_by_channel_id.read().unwrap();
 			if let Some(counterparty_node_id) = peer_by_channel_id.get(&channel_id) {
@@ -1161,32 +1267,16 @@ where
 								.get_mut(&intercept_scid)
 							{
 								match jit_channel.htlc_handling_failed() {
-									Ok(Some(ForwardPaymentAction(
-										channel_id,
-										FeePayment { opening_fee_msat, htlcs },
-									))) => {
-										let amounts_to_forward_msat =
-											calculate_amount_to_forward_per_htlc(
-												&htlcs,
-												opening_fee_msat,
-											);
-
-										for (intercept_id, amount_to_forward_msat) in
-											amounts_to_forward_msat
-										{
-											self.channel_manager
-												.get_cm()
-												.forward_intercepted_htlc(
-													intercept_id,
-													&channel_id,
-													*counterparty_node_id,
-													amount_to_forward_msat,
-												)?;
-										}
+									Ok(Some(forward_payment)) => {
+										forward_result = self.forward_fee_payment(
+											counterparty_node_id,
+											jit_channel,
+											forward_payment,
+										);
 									},
 									Ok(None) => {},
 									Err(e) => {
-										return Err(APIError::APIMisuseError {
+										forward_result = Err(APIError::APIMisuseError {
 											err: format!("Unable to fail HTLC: {}.", e.err),
 										});
 									},
@@ -1211,7 +1301,7 @@ where
 			})?;
 		}
 
-		Ok(())
+		forward_result
 	}
 
 	/// Forward [`Event::PaymentForwarded`] event parameter into this function.
@@ -1219,9 +1309,17 @@ where
 	/// Will register the forwarded payment as having paid the JIT channel fee, and forward any held
 	/// and future HTLCs for the SCID of the initial invoice.
 	///
-	/// When the reported skimmed fee equals or exceeds the promised opening fee, any HTLCs that
-	/// were being held for that JIT channel are forwarded. In a `client_trusts_lsp` flow, once
-	/// the fee has been fully paid, the channel's funding transaction will be broadcasted.
+	/// A payment made of several HTLCs is reported by one [`Event::PaymentForwarded`] per HTLC,
+	/// each carrying the part of the opening fee skimmed from that HTLC, so every one of these
+	/// events needs to be forwarded. Once the skimmed fees add up to the promised opening fee, any
+	/// HTLCs that were being held for that JIT channel are forwarded. In a `client_trusts_lsp`
+	/// flow, once the fee has been fully paid, the channel's funding transaction will be
+	/// broadcasted.
+	///
+	/// `prev_htlcs` is used to recognize events that report a forward that was already accounted
+	/// for, e.g., as they are replayed, so it is safe to call this repeatedly for the same event.
+	/// Events serialized by LDK versions prior to 0.3 don't provide HTLC IDs, so the fees skimmed
+	/// from the forwards they report aren't counted towards the opening fee.
 	///
 	/// Note that `next_channel_id` and `skimmed_fee_msat` are required to be provided.
 	/// Therefore, the corresponding [`Event::PaymentForwarded`] events need to be generated and
@@ -1229,7 +1327,7 @@ where
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub async fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<(), APIError> {
 		let mut should_persist = None;
 		let mut forward_err = None;
@@ -1248,7 +1346,7 @@ where
 						if let Some(jit_channel) =
 							peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 						{
-							match jit_channel.payment_forwarded(skimmed_fee_msat) {
+							match jit_channel.payment_forwarded(skimmed_fee_msat, prev_htlcs) {
 								Ok(Some(ForwardHTLCsAction(channel_id, htlcs))) => {
 									// The fee is paid, so a failed forward must not block finalizing.
 									for htlc in htlcs {
@@ -1508,6 +1606,7 @@ where
 		&self, user_channel_id: u128, channel_id: &ChannelId, counterparty_node_id: &PublicKey,
 	) -> Result<(), APIError> {
 		let mut should_persist = false;
+		let mut forward_result = Ok(());
 		{
 			let mut peer_by_channel_id = self.peer_by_channel_id.write().unwrap();
 			peer_by_channel_id.insert(*channel_id, *counterparty_node_id);
@@ -1524,24 +1623,14 @@ where
 						peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 					{
 						match jit_channel.channel_ready(*channel_id) {
-							Ok(ForwardPaymentAction(
-								channel_id,
-								FeePayment { opening_fee_msat, htlcs },
-							)) => {
-								let amounts_to_forward_msat =
-									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat);
-
-								for (intercept_id, amount_to_forward_msat) in
-									amounts_to_forward_msat
-								{
-									self.channel_manager.get_cm().forward_intercepted_htlc(
-										intercept_id,
-										&channel_id,
-										*counterparty_node_id,
-										amount_to_forward_msat,
-									)?;
-								}
+							Ok(Some(forward_payment)) => {
+								forward_result = self.forward_fee_payment(
+									counterparty_node_id,
+									jit_channel,
+									forward_payment,
+								);
 							},
+							Ok(None) => {},
 							Err(e) => {
 								return Err(APIError::APIMisuseError {
 									err: format!(
@@ -1587,7 +1676,63 @@ where
 			})?;
 		}
 
+		forward_result
+	}
+
+	/// Forwards the given intercepted HTLCs over `channel_id`, in order. If one of them cannot be
+	/// forwarded, it and all the ones after it are failed back right away instead of being held
+	/// until they time out.
+	fn forward_htlcs(
+		&self, counterparty_node_id: &PublicKey, channel_id: &ChannelId,
+		htlcs: impl IntoIterator<Item = (InterceptId, u64)>,
+	) -> Result<(), APIError> {
+		let channel_manager = self.channel_manager.get_cm();
+		let mut htlcs = htlcs.into_iter();
+		while let Some((intercept_id, amount_to_forward_msat)) = htlcs.next() {
+			if let Err(e) = channel_manager.forward_intercepted_htlc(
+				intercept_id,
+				channel_id,
+				*counterparty_node_id,
+				amount_to_forward_msat,
+			) {
+				// An HTLC that is no longer held has already been failed back.
+				let _ = channel_manager.fail_intercepted_htlc(intercept_id);
+				for (intercept_id, _) in htlcs {
+					let _ = channel_manager.fail_intercepted_htlc(intercept_id);
+				}
+				return Err(e);
+			}
+		}
 		Ok(())
+	}
+
+	/// Forwards a payment while skimming the opening fee from it. A payment that cannot be
+	/// forwarded will never resolve, so it is treated as having failed and the next payment that
+	/// is ready to pay the fee is forwarded in its place. Returns the first forwarding error.
+	fn forward_fee_payment(
+		&self, counterparty_node_id: &PublicKey, jit_channel: &mut OutboundJITChannel,
+		forward_payment: ForwardPaymentAction,
+	) -> Result<(), APIError> {
+		let mut result = Ok(());
+		let mut next_payment = Some(forward_payment);
+		while let Some(ForwardPaymentAction(channel_id, FeePayment { opening_fee_msat, htlcs })) =
+			next_payment.take()
+		{
+			let amounts_to_forward_msat =
+				calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat);
+			if let Err(e) =
+				self.forward_htlcs(counterparty_node_id, &channel_id, amounts_to_forward_msat)
+			{
+				if result.is_ok() {
+					result = Err(e);
+				}
+				next_payment =
+					jit_channel.htlc_handling_failed().map_err(|e| APIError::APIMisuseError {
+						err: format!("Unable to fail unforwardable payment: {}", e.err),
+					})?;
+			}
+		}
+		result
 	}
 
 	fn handle_get_info_request(
@@ -2374,9 +2519,10 @@ where
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64, prev_htlcs: &[InboundHTLCLocator],
 	) -> Result<(), APIError> {
-		let mut fut = pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee_msat));
+		let mut fut =
+			pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee_msat, prev_htlcs));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
@@ -2503,6 +2649,32 @@ mod tests {
 	use lightning::util::ser::{Readable, Writeable};
 
 	const MAX_VALUE_MSAT: u64 = 21_000_000_0000_0000_000;
+
+	fn inbound_htlc(htlc_id: u64) -> InboundHTLCLocator {
+		InboundHTLCLocator {
+			channel_id: ChannelId([30; 32]),
+			htlc_id: Some(htlc_id),
+			amount_msat: None,
+			user_channel_id: None,
+			node_id: None,
+		}
+	}
+
+	fn pending_payment_forward_state() -> OutboundJITChannelState {
+		OutboundJITChannelState::PendingPaymentForward {
+			payment_queue: PaymentQueue::new(),
+			opening_fee_msat: 100,
+			channel_id: ChannelId([200; 32]),
+		}
+	}
+
+	fn replacement_htlc() -> InterceptedHTLC {
+		InterceptedHTLC {
+			intercept_id: InterceptId([9; 32]),
+			expected_outbound_amount_msat: 1_000,
+			payment_hash: PaymentHash([101; 32]),
+		}
+	}
 
 	#[test]
 	fn rand_test_calculate_amount_to_forward() {
@@ -2668,7 +2840,7 @@ mod tests {
 		// Channel opens, becomes ready, and multipart payment A gets forwarded.
 		{
 			let ForwardPaymentAction(channel_id, payment) =
-				state.channel_ready(ChannelId([200; 32])).unwrap();
+				state.channel_ready(ChannelId([200; 32]), &payment_size_msat).unwrap().unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
 			assert_eq!(payment.opening_fee_msat, 10_000_000);
 			assert_eq!(
@@ -2705,7 +2877,7 @@ mod tests {
 		}
 		// Payment A fails.
 		{
-			let action = state.htlc_handling_failed().unwrap();
+			let action = state.htlc_handling_failed(&payment_size_msat).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PendingPayment { .. }));
 			// No payments have received sufficient HTLCs yet.
 			assert!(action.is_none());
@@ -2749,7 +2921,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(100000000000).unwrap();
+			let action = state.payment_forwarded(100000000000, &[inbound_htlc(0)]).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -2835,7 +3007,7 @@ mod tests {
 		// Channel opens, becomes ready, and payment A gets forwarded.
 		{
 			let ForwardPaymentAction(channel_id, payment) =
-				state.channel_ready(ChannelId([200; 32])).unwrap();
+				state.channel_ready(ChannelId([200; 32]), &payment_size_msat).unwrap().unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
 			assert_eq!(payment.opening_fee_msat, 10_000_000);
 			assert_eq!(
@@ -2865,7 +3037,7 @@ mod tests {
 		}
 		// Payment A fails, and payment B is forwarded.
 		{
-			let action = state.htlc_handling_failed().unwrap();
+			let action = state.htlc_handling_failed(&payment_size_msat).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }));
 			match action {
 				Some(ForwardPaymentAction(channel_id, payment)) => {
@@ -2884,7 +3056,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(10000000000).unwrap();
+			let action = state.payment_forwarded(10000000000, &[inbound_htlc(0)]).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -2963,7 +3135,7 @@ mod tests {
 		assert!(decoded_jit_channel.htlc_intercepted(htlc).unwrap().is_none());
 
 		let ForwardPaymentAction(_, fee_payment) =
-			decoded_jit_channel.channel_ready(ChannelId([3; 32])).unwrap();
+			decoded_jit_channel.channel_ready(ChannelId([3; 32])).unwrap().unwrap();
 		assert_eq!(fee_payment.htlcs, vec![htlc]);
 	}
 
@@ -3078,7 +3250,8 @@ mod tests {
 		}
 
 		let channel_id = ChannelId([7; 32]);
-		let ForwardPaymentAction(_, fee_payment) = jit_channel.channel_ready(channel_id).unwrap();
+		let ForwardPaymentAction(_, fee_payment) =
+			jit_channel.channel_ready(channel_id).unwrap().unwrap();
 		assert_eq!(fee_payment.opening_fee_msat, min_fee_msat);
 
 		let followup = jit_channel.htlc_handling_failed().unwrap();
@@ -3100,7 +3273,7 @@ mod tests {
 		let second_payment_hash = PaymentHash([99; 32]);
 		let second_htlc = InterceptedHTLC {
 			intercept_id: InterceptId([2; 32]),
-			expected_outbound_amount_msat: min_fee_msat,
+			expected_outbound_amount_msat: payment_size_msat.unwrap(),
 			payment_hash: second_payment_hash,
 		};
 		let action2 = jit_channel.htlc_intercepted(second_htlc).unwrap();
@@ -3117,14 +3290,14 @@ mod tests {
 		);
 
 		// Forward a payment that is not enough to cover the fees
-		let _ = jit_channel.payment_forwarded(min_fee_msat - 1).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee_msat - 1, &[inbound_htlc(0)]).unwrap();
 
 		assert!(
 			!jit_channel.should_broadcast_funding_transaction(),
 			"Should not broadcast before all the fees are collected"
 		);
 
-		let _ = jit_channel.payment_forwarded(min_fee_msat).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee_msat, &[inbound_htlc(1)]).unwrap();
 
 		let broadcast_allowed = jit_channel.should_broadcast_funding_transaction();
 
@@ -3132,5 +3305,359 @@ mod tests {
 			broadcast_allowed,
 			"Broadcast was not allowed even though all the skimmed fees were collected"
 		);
+	}
+
+	fn test_opening_fee_params() -> LSPS2OpeningFeeParams {
+		LSPS2OpeningFeeParams {
+			min_fee_msat: 10_000_000,
+			proportional: 10_000,
+			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+			min_lifetime: 4032,
+			max_client_to_self_delay: 2016,
+			min_payment_size_msat: 10_000_000,
+			max_payment_size_msat: 1_000_000_000,
+			promise: "ignore".to_string(),
+		}
+	}
+
+	#[test]
+	fn test_fixed_mpp_forwarding_requires_full_payment() {
+		let mut jit_channel =
+			OutboundJITChannel::new(Some(500_000_000), test_opening_fee_params(), 42, false);
+		let payment = |id, amount_msat, payment_hash| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([payment_hash; 32]),
+		};
+
+		assert!(jit_channel.htlc_intercepted(payment(0, 20_000_000, 100)).unwrap().is_none());
+		assert!(matches!(
+			jit_channel.htlc_intercepted(payment(1, 500_000_000, 101)).unwrap(),
+			Some(HTLCInterceptedAction::OpenChannel(_))
+		));
+
+		let ForwardPaymentAction(_, fee_payment) =
+			jit_channel.channel_ready(ChannelId([200; 32])).unwrap().unwrap();
+		assert_eq!(fee_payment.htlcs, vec![payment(1, 500_000_000, 101)]);
+		assert!(jit_channel.htlc_handling_failed().unwrap().is_none());
+
+		let action = jit_channel.htlc_intercepted(payment(2, 480_000_000, 100)).unwrap();
+		match action {
+			Some(HTLCInterceptedAction::ForwardPayment(_, fee_payment)) => {
+				assert_eq!(
+					fee_payment.htlcs,
+					vec![payment(0, 20_000_000, 100), payment(2, 480_000_000, 100)]
+				);
+			},
+			other => panic!("expected complete fixed-size MPP to forward, got {:?}", other),
+		}
+	}
+
+	/// The opening fee is skimmed across all parts of a multi-part payment, and each part is
+	/// reported as forwarded on its own. The fee only counts as collected once the skims of all
+	/// parts add up to it.
+	#[test]
+	fn test_opening_fee_collected_across_payment_parts() {
+		let payment_size_msat = 500_000_000;
+		let mut jit_channel =
+			OutboundJITChannel::new(Some(payment_size_msat), test_opening_fee_params(), 42, true);
+		let part = |id, amount_msat, hash| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([hash; 32]),
+		};
+		let parts = [part(0, 200_000_000, 100), part(1, 300_000_000, 100)];
+		let queued = part(2, 1_000_000, 101);
+
+		assert!(jit_channel.htlc_intercepted(parts[0]).unwrap().is_none());
+		assert!(matches!(
+			jit_channel.htlc_intercepted(parts[1]).unwrap(),
+			Some(HTLCInterceptedAction::OpenChannel(_))
+		));
+		assert!(jit_channel.htlc_intercepted(queued).unwrap().is_none());
+
+		let channel_id = ChannelId([200; 32]);
+		let ForwardPaymentAction(_, FeePayment { opening_fee_msat, htlcs }) =
+			jit_channel.channel_ready(channel_id).unwrap().unwrap();
+		let skims: Vec<u64> = calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat)
+			.into_iter()
+			.zip(htlcs.iter())
+			.map(|((_, forwarded_msat), htlc)| htlc.expected_outbound_amount_msat - forwarded_msat)
+			.collect();
+		assert_eq!(skims.len(), 2);
+		assert!(skims.iter().all(|skim| *skim > 0 && *skim < opening_fee_msat));
+		assert_eq!(skims.iter().sum::<u64>(), opening_fee_msat);
+
+		jit_channel.set_funding_tx(Transaction {
+			version: Version(2),
+			lock_time: LockTime::ZERO,
+			input: vec![],
+			output: vec![],
+		});
+		jit_channel.set_funding_tx_broadcast_safe(true);
+
+		assert!(jit_channel.payment_forwarded(skims[0], &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(
+			!jit_channel.should_broadcast_funding_transaction(),
+			"Part of the opening fee must not count as all of it"
+		);
+
+		match jit_channel.payment_forwarded(skims[1], &[inbound_htlc(1)]).unwrap() {
+			Some(ForwardHTLCsAction(forwarded_channel_id, htlcs)) => {
+				assert_eq!(forwarded_channel_id, channel_id);
+				assert_eq!(htlcs, vec![queued]);
+			},
+			other => panic!("Expected the queued HTLCs to be released, got {:?}", other),
+		}
+		assert!(
+			jit_channel.should_broadcast_funding_transaction(),
+			"The opening fee was collected in full across both parts"
+		);
+	}
+
+	/// A JIT channel holds at most a fixed number of HTLCs, but an HTLC it already holds may always
+	/// be presented again, as happens when events are replayed after a restart.
+	#[test]
+	fn test_held_htlc_cap_admits_replays() {
+		let mut jit_channel =
+			OutboundJITChannel::new(Some(100_000_000), test_opening_fee_params(), 42, false);
+		for i in 0..MAX_PENDING_HTLCS_PER_JIT_CHANNEL {
+			let htlc = InterceptedHTLC {
+				intercept_id: InterceptId([i as u8; 32]),
+				expected_outbound_amount_msat: 1_000,
+				payment_hash: PaymentHash([i as u8; 32]),
+			};
+			assert!(jit_channel.can_queue_htlc(htlc.intercept_id));
+			assert!(jit_channel.htlc_intercepted(htlc).unwrap().is_none());
+		}
+
+		assert!(!jit_channel.can_queue_htlc(InterceptId([255; 32])), "The cap must be enforced");
+		assert!(jit_channel.can_queue_htlc(InterceptId([0; 32])), "A held HTLC must be admitted");
+
+		assert!(jit_channel.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([0; 32])));
+		assert!(jit_channel.can_queue_htlc(InterceptId([255; 32])), "Dropping a part frees a slot");
+	}
+
+	/// Dropping the HTLC that failed must leave every other queued HTLC, and the state the JIT
+	/// channel is in, exactly as they were.
+	#[test]
+	fn test_retain_htlcs_preserves_other_payments_and_state() {
+		let htlc = |id, hash| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: 100_000_000,
+			payment_hash: PaymentHash([hash; 32]),
+		};
+		let failed = htlc(0, 100);
+		let sibling = htlc(1, 100);
+		let other_payment = htlc(2, 101);
+		let mut payment_queue = PaymentQueue::new();
+		payment_queue.add_htlc(failed);
+		payment_queue.add_htlc(sibling);
+		payment_queue.add_htlc(other_payment);
+
+		let opening_fee_msat = 10_000_000;
+		let channel_id = ChannelId([42; 32]);
+		for state in [
+			OutboundJITChannelState::PendingInitialPayment { payment_queue: payment_queue.clone() },
+			OutboundJITChannelState::PendingChannelOpen {
+				payment_queue: payment_queue.clone(),
+				opening_fee_msat,
+			},
+			OutboundJITChannelState::PendingPaymentForward {
+				payment_queue: payment_queue.clone(),
+				opening_fee_msat,
+				channel_id,
+			},
+			OutboundJITChannelState::PendingPayment {
+				payment_queue: payment_queue.clone(),
+				opening_fee_msat,
+				channel_id,
+			},
+		] {
+			let mut jit_channel =
+				OutboundJITChannel::new(Some(500_000_000), test_opening_fee_params(), 42, false);
+			jit_channel.state = state;
+			assert!(
+				jit_channel.retain_htlcs(|htlc| htlc.intercept_id != failed.intercept_id),
+				"The failed HTLC must be dropped in every queued state"
+			);
+			assert!(
+				!jit_channel.retain_htlcs(|htlc| htlc.intercept_id != failed.intercept_id),
+				"A pass that drops nothing must not report a change"
+			);
+			let mut retained = match jit_channel.state {
+				OutboundJITChannelState::PendingInitialPayment { payment_queue }
+				| OutboundJITChannelState::PendingChannelOpen { payment_queue, .. }
+				| OutboundJITChannelState::PendingPaymentForward { payment_queue, .. }
+				| OutboundJITChannelState::PendingPayment { payment_queue, .. } => payment_queue,
+				state => panic!("Dropping an HTLC must preserve the state, got {:?}", state),
+			};
+			assert_eq!(retained.pop_greater_than_msat(0).unwrap().htlcs, vec![sibling]);
+			assert_eq!(retained.pop_greater_than_msat(0).unwrap().htlcs, vec![other_payment]);
+			assert!(retained.pop_greater_than_msat(0).is_none());
+		}
+	}
+
+	/// A payment that loses a part while the channel is being opened must not strand the channel:
+	/// the fee is still owed and a replacement part has to be able to complete the payment.
+	#[test]
+	fn test_channel_ready_waits_for_a_drained_opening_payment() {
+		let payment_size_msat = 500_000_000;
+		let mut jit_channel =
+			OutboundJITChannel::new(Some(payment_size_msat), test_opening_fee_params(), 42, false);
+		let part = |id, amount_msat| InterceptedHTLC {
+			intercept_id: InterceptId([id; 32]),
+			expected_outbound_amount_msat: amount_msat,
+			payment_hash: PaymentHash([100; 32]),
+		};
+
+		assert!(jit_channel.htlc_intercepted(part(0, 200_000_000)).unwrap().is_none());
+		assert!(matches!(
+			jit_channel.htlc_intercepted(part(1, 300_000_000)).unwrap(),
+			Some(HTLCInterceptedAction::OpenChannel(_))
+		));
+
+		// One part is lost while the channel is opening, leaving the payment short.
+		assert!(jit_channel.retain_htlcs(|htlc| htlc.intercept_id != InterceptId([0; 32])));
+
+		let channel_id = ChannelId([200; 32]);
+		assert!(
+			jit_channel.channel_ready(channel_id).unwrap().is_none(),
+			"A short opening payment must wait rather than fail the channel"
+		);
+
+		// The replacement part completes the payment on the channel that is already open.
+		match jit_channel.htlc_intercepted(part(2, 200_000_000)).unwrap() {
+			Some(HTLCInterceptedAction::ForwardPayment(forwarded_channel_id, fee_payment)) => {
+				assert_eq!(forwarded_channel_id, channel_id);
+				assert_eq!(fee_payment.htlcs, vec![part(1, 300_000_000), part(2, 200_000_000)]);
+			},
+			other => panic!("Expected the completed payment to forward, got {:?}", other),
+		}
+	}
+
+	#[test]
+	fn test_repeated_forward_is_credited_once() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(
+			matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }),
+			"A repeated forward must not be credited twice, got {:?}",
+			state
+		);
+
+		// The credited forwards are still known after a restart.
+		let mut state: OutboundJITChannelState = Readable::read(&mut &state.encode()[..]).unwrap();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }));
+
+		// The same HTLC ID in another channel is a different forward.
+		let other_channel_htlc =
+			InboundHTLCLocator { channel_id: ChannelId([31; 32]), ..inbound_htlc(0) };
+		assert!(state.payment_forwarded(50, &[other_channel_htlc]).unwrap().is_some());
+		assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
+	}
+
+	#[test]
+	fn test_forward_with_several_inbound_htlcs_is_credited_once() {
+		// A trampoline forward may have several inbound HTLCs.
+		let trampoline_htlcs = [inbound_htlc(0), inbound_htlc(1)];
+		let reordered_htlcs = [inbound_htlc(1), inbound_htlc(0)];
+		for repeated_htlcs in [&trampoline_htlcs, &reordered_htlcs] {
+			let mut state = pending_payment_forward_state();
+			assert!(state.payment_forwarded(50, &trampoline_htlcs).unwrap().is_none());
+			assert!(
+				state.payment_forwarded(50, repeated_htlcs).unwrap().is_none(),
+				"Reports of the same inbound HTLCs must be credited once"
+			);
+			assert!(state.payment_forwarded(50, &[inbound_htlc(2)]).unwrap().is_some());
+		}
+	}
+
+	#[test]
+	fn test_repeated_forward_is_credited_once_across_replacement_payment() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state.htlc_handling_failed(&None).unwrap().is_none());
+		assert!(matches!(state, OutboundJITChannelState::PendingPayment { .. }));
+
+		let mut state: OutboundJITChannelState = Readable::read(&mut &state.encode()[..]).unwrap();
+		assert!(matches!(
+			state.htlc_intercepted(&test_opening_fee_params(), &None, replacement_htlc()),
+			Ok(Some(HTLCInterceptedAction::ForwardPayment(..)))
+		));
+
+		for _ in 0..2 {
+			assert!(state.payment_forwarded(50, &[inbound_htlc(0)]).unwrap().is_none());
+			assert!(
+				matches!(state, OutboundJITChannelState::PendingPaymentForward { .. }),
+				"A forward of the failed payment must not be credited again, got {:?}",
+				state
+			);
+		}
+		assert!(state.payment_forwarded(50, &[inbound_htlc(1)]).unwrap().is_some());
+	}
+
+	#[test]
+	fn test_report_without_skimmed_fee_does_not_mask_fee() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(0, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(
+			state.payment_forwarded(100, &[inbound_htlc(0)]).unwrap().is_some(),
+			"The fee must be credited once it is reported"
+		);
+	}
+
+	#[test]
+	fn test_replacement_payment_only_pays_outstanding_fee() {
+		// The replacement is already queued when the first payment fails.
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(40, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state
+			.htlc_intercepted(&test_opening_fee_params(), &None, replacement_htlc())
+			.unwrap()
+			.is_none());
+		let ForwardPaymentAction(_, fee_payment) =
+			state.htlc_handling_failed(&None).unwrap().unwrap();
+		assert_eq!(fee_payment.opening_fee_msat, 60, "Only the outstanding fee must be skimmed");
+		assert!(state.payment_forwarded(60, &[inbound_htlc(1)]).unwrap().is_some());
+
+		// The replacement only arrives after the first payment failed.
+		let mut state = pending_payment_forward_state();
+		assert!(state.payment_forwarded(40, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(state.htlc_handling_failed(&None).unwrap().is_none());
+		let mut state: OutboundJITChannelState = Readable::read(&mut &state.encode()[..]).unwrap();
+		match state.htlc_intercepted(&test_opening_fee_params(), &None, replacement_htlc()) {
+			Ok(Some(HTLCInterceptedAction::ForwardPayment(_, fee_payment))) => {
+				assert_eq!(
+					fee_payment.opening_fee_msat, 60,
+					"Only the outstanding fee must be skimmed"
+				)
+			},
+			other => panic!("Expected the replacement to be forwarded, got {:?}", other),
+		}
+		assert!(state.payment_forwarded(60, &[inbound_htlc(1)]).unwrap().is_some());
+	}
+
+	#[test]
+	fn test_fee_of_failed_payment_is_collected_while_awaiting_replacement() {
+		let mut state = pending_payment_forward_state();
+		assert!(state.htlc_handling_failed(&None).unwrap().is_none());
+		assert!(
+			state.payment_forwarded(40, &[inbound_htlc(0)]).unwrap().is_none(),
+			"A late claim must be accepted"
+		);
+		assert!(state.payment_forwarded(40, &[inbound_htlc(0)]).unwrap().is_none());
+		assert!(matches!(state, OutboundJITChannelState::PendingPayment { .. }));
+
+		// Once the fee is collected, HTLCs that are too small to pay it are released.
+		let held = InterceptedHTLC { expected_outbound_amount_msat: 1, ..replacement_htlc() };
+		assert!(state.htlc_intercepted(&test_opening_fee_params(), &None, held).unwrap().is_none());
+		assert_eq!(
+			state.payment_forwarded(60, &[inbound_htlc(1)]).unwrap(),
+			Some(ForwardHTLCsAction(ChannelId([200; 32]), vec![held]))
+		);
+		assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 	}
 }
