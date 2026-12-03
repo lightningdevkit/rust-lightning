@@ -13240,18 +13240,27 @@ where
 		let invoice_request = builder.build_and_sign()?;
 		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
 
-		self.flow.enqueue_invoice_request(
-			invoice_request.clone(), payment_id, nonce,
-			self.get_peers_for_blinded_path()
-		)?;
-
 		let retryable_invoice_request = RetryableInvoiceRequest {
 			invoice_request: invoice_request.clone(),
 			nonce,
-			needs_retry: true,
+			// Only retried once enqueued, so a request we fail to enqueue is never sent.
+			needs_retry: false,
 		};
 
-		create_pending_payment(retryable_invoice_request)
+		create_pending_payment(retryable_invoice_request)?;
+
+		match self.flow.enqueue_invoice_request(
+			invoice_request, payment_id, nonce, self.get_peers_for_blinded_path()
+		) {
+			Ok(()) => {
+				self.pending_outbound_payments.mark_invoice_request_for_retry(payment_id);
+				Ok(())
+			},
+			Err(e) => {
+				self.pending_outbound_payments.remove_awaiting_invoice(payment_id);
+				Err(e)
+			},
+		}
 	}
 
 	/// Creates a [`Bolt12Invoice`] for a [`Refund`] and enqueues it to be sent via an onion
@@ -17032,7 +17041,23 @@ where
 							},
 						);
 					}
+					let monitor_outbound_htlcs = monitor.get_all_current_outbound_htlcs();
 					for (source, hash, cp_id, chan_id) in shutdown_result.dropped_outbound_htlcs {
+						// HTLCs in the holding cell of the (stale) `ChannelManager` may have since
+						// been freed and sent to the counterparty. If the newer `ChannelMonitor` has
+						// such an HTLC in a counterparty commitment transaction, the counterparty
+						// may yet claim it, so we must leave it to the `ChannelMonitor` to resolve
+						// rather than failing it backwards.
+						if monitor_outbound_htlcs.contains_key(&source) {
+							let logger = WithChannelContext::from(
+								&args.logger,
+								&channel.context,
+								Some(hash),
+							);
+							log_info!(logger,
+								"Not failing HTLC which was in the holding cell of the (stale) ChannelManager as the ChannelMonitor will resolve it");
+							continue;
+						}
 						let reason = LocalHTLCFailureReason::ChannelClosed;
 						failed_htlcs.push((source, hash, cp_id, chan_id, reason, None));
 					}

@@ -1333,6 +1333,11 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	/// reaching `ANTI_REORG_DELAY` confirmations.
 	funding_spend_confirmed: Option<Txid>,
 
+	/// The height at which the transaction in `funding_spend_confirmed` confirmed. Will be `None`
+	/// if the funding spend confirmed before this field was introduced, in which case only an
+	/// upper bound on the height is available.
+	funding_spend_confirmed_height: Option<u32>,
+
 	confirmed_commitment_tx_counterparty_output: CommitmentTxCounterpartyOutputInfo,
 	/// The set of HTLCs which have been either claimed or failed on chain and have reached
 	/// the requisite confirmations on the claim/fail transaction (either ANTI_REORG_DELAY or the
@@ -1760,6 +1765,7 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(34, channel_monitor.alternative_funding_confirmed, option),
 		(35, channel_monitor.is_manual_broadcast, required),
 		(37, channel_monitor.funding_seen_onchain, required),
+		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 	});
 
 	Ok(())
@@ -1961,6 +1967,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 			holder_tx_signed: false,
 			funding_spend_seen: false,
 			funding_spend_confirmed: None,
+			funding_spend_confirmed_height: None,
 			confirmed_commitment_tx_counterparty_output: None,
 			htlcs_resolved_on_chain: Vec::new(),
 			htlcs_resolved_to_user: new_hash_set(),
@@ -3830,17 +3837,31 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		Ok(())
 	}
 
-	/// Returns the txid of the confirmed transaction which spends the funding output and, if it
-	/// has not reached its confirmation threshold yet, the height at which it confirmed.
-	fn confirmed_funding_spend(&self) -> Option<(Txid, Option<u32>)> {
-		self.funding_spend_confirmed.map(|txid| (txid, None)).or_else(|| {
-			self.onchain_events_awaiting_threshold_conf.iter().find_map(|event| match event.event {
-				OnchainEvent::FundingSpendConfirmation { .. } => {
-					Some((event.txid, Some(event.height)))
-				},
-				_ => None,
+	/// Returns the txid of the confirmed transaction which spends the funding output and the
+	/// maximum height at which it can have confirmed. If we tracked the exact confirmation
+	/// height of the spend we return it, which is always the case for funding spends which
+	/// confirmed after the height started being tracked. Otherwise, once the spend has reached
+	/// its confirmation threshold we no longer track the exact height, so we return an upper
+	/// bound on it instead: it cannot have confirmed later than `ANTI_REORG_DELAY - 1` blocks
+	/// below our current tip.
+	fn confirmed_funding_spend_max_height(&self) -> Option<(Txid, u32)> {
+		self.funding_spend_confirmed
+			.map(|txid| {
+				let conf_height = self
+					.funding_spend_confirmed_height
+					.unwrap_or_else(|| self.best_block.height.saturating_sub(ANTI_REORG_DELAY - 1));
+				(txid, conf_height)
 			})
-		})
+			.or_else(|| {
+				self.onchain_events_awaiting_threshold_conf.iter().find_map(|event| {
+					match event.event {
+						OnchainEvent::FundingSpendConfirmation { .. } => {
+							Some((event.txid, event.height))
+						},
+						_ => None,
+					}
+				})
+			})
 	}
 
 	/// Provides a payment_hash->payment_preimage mapping. Will be automatically pruned when all
@@ -3869,7 +3890,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			});
 
 		let (confirmed_spend_txid, confirmed_spend_height) =
-			if let Some((txid, height)) = self.confirmed_funding_spend() {
+			if let Some((txid, height)) = self.confirmed_funding_spend_max_height() {
 				(txid, height)
 			} else {
 				return;
@@ -3883,7 +3904,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				let htlc_claim_reqs = self.get_counterparty_output_claims_for_preimage(*payment_preimage, funding_spent, $commitment_number, $txid, $htlcs, confirmed_spend_height);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
-					htlc_claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
+					htlc_claim_reqs, confirmed_spend_height, self.best_block.height, broadcaster,
 					conf_target, &self.destination_script, fee_estimator, logger,
 				);
 			}
@@ -3929,15 +3950,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				None
 			};
 			if let Some(holder_commitment_tx) = holder_commitment_tx {
-				// Assume that the broadcasted commitment transaction confirmed in the current best
-				// block. Even if not, its a reasonable metric for the bump criteria on the HTLC
-				// transactions.
+				// Use the (possibly upper-bounded, see `confirmed_funding_spend_max_height`) height at which
+				// the commitment transaction confirmed rather than the current best block, as the
+				// claims we generate here must survive a reorg of the blocks on top of it.
 				let (claim_reqs, _) = self.get_broadcasted_holder_claims(
-					funding_spent, holder_commitment_tx, self.best_block.height,
+					funding_spent, holder_commitment_tx, confirmed_spend_height,
 				);
 				let conf_target = self.closure_conf_target();
 				self.onchain_tx_handler.update_claims_view_from_requests(
-					claim_reqs, self.best_block.height, self.best_block.height, broadcaster,
+					claim_reqs, confirmed_spend_height, self.best_block.height, broadcaster,
 					conf_target, &self.destination_script, fee_estimator, logger,
 				);
 			}
@@ -4041,8 +4062,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			return;
 		}
 		let conf_target = self.closure_conf_target();
+		// The funding output exists as of the block the funding transaction confirmed in. If its
+		// we're not sure, assume that it has at least ANTI_REORG_DELAY confirmations, as we can
+		// just hold onto our funding spends in any case.
+		let funding_conf_height = self
+			.alternative_funding_confirmed
+			.map(|(_, height)| height)
+			.unwrap_or(self.best_block.height.saturating_sub(ANTI_REORG_DELAY - 1));
 		self.onchain_tx_handler.update_claims_view_from_requests(
-			claimable_outpoints, self.best_block.height, self.best_block.height, broadcaster,
+			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
 			conf_target, &self.destination_script, fee_estimator, logger,
 		);
 	}
@@ -4919,7 +4947,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&self, preimage: PaymentPreimage, funding_spent: &FundingScope, commitment_number: u64,
 		commitment_txid: Txid,
 		per_commitment_option: Option<&Vec<(HTLCOutputInCommitment, Option<Box<HTLCSource>>)>>,
-		confirmation_height: Option<u32>,
+		confirmation_height: u32,
 	) -> Vec<PackageTemplate> {
 		let per_commitment_claimable_data = match per_commitment_option {
 			Some(outputs) => outputs,
@@ -4942,7 +4970,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 								preimage,
 								htlc.clone(),
 								funding_spent.channel_parameters.clone(),
-								confirmation_height,
+								Some(confirmation_height),
 							),
 						);
 						Some(PackageTemplate::build_package(
@@ -5843,6 +5871,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				},
 				OnchainEvent::FundingSpendConfirmation { commitment_tx_to_counterparty_output, .. } => {
 					self.funding_spend_confirmed = Some(entry.txid);
+					self.funding_spend_confirmed_height = Some(entry.height);
 					self.confirmed_commitment_tx_counterparty_output = commitment_tx_to_counterparty_output;
 					if self.alternative_funding_confirmed.is_none() {
 						for funding in self.pending_funding.drain(..) {
@@ -5932,7 +5961,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 
 		// Claims of irrevocably spent HTLC outputs can never confirm.
-		if let Some((txid, _)) = self.confirmed_funding_spend() {
+		if let Some((txid, _)) = self.confirmed_funding_spend_max_height() {
 			let best_height = self.best_block.height;
 			let resolved_outputs = self.htlcs_resolved_on_chain.iter()
 				.filter_map(|htlc| htlc.commitment_tx_output_idx);
@@ -6750,6 +6779,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 		let holder_tx_signed = Readable::read(reader)?;
 
 		let mut funding_spend_confirmed = None;
+		let mut funding_spend_confirmed_height = None;
 		let mut htlcs_resolved_on_chain = Some(Vec::new());
 		let mut htlcs_resolved_to_user = Some(new_hash_set());
 		let mut funding_spend_seen = Some(false);
@@ -6791,6 +6821,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(34, alternative_funding_confirmed, option),
 			(35, is_manual_broadcast, (default_value, false)),
 			(37, funding_seen_onchain, (default_value, true)),
+			(49, funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 		});
 		// Note that `payment_preimages_with_info` was added (and is always written) in LDK 0.1, so
 		// we can use it to determine if this monitor was last written by LDK 0.1 or later.
@@ -6950,6 +6981,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			holder_pays_commitment_tx_fee,
 			funding_spend_seen: funding_spend_seen.unwrap(),
 			funding_spend_confirmed,
+			funding_spend_confirmed_height,
 			confirmed_commitment_tx_counterparty_output,
 			htlcs_resolved_on_chain: htlcs_resolved_on_chain.unwrap(),
 			htlcs_resolved_to_user: htlcs_resolved_to_user.unwrap(),
