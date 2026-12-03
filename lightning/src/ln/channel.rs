@@ -11687,6 +11687,25 @@ where
 			);
 		}
 
+		if self.is_awaiting_initial_mon_persist() {
+			// Handling a `shutdown` cooperatively may require generating a `ChannelMonitorUpdate`,
+			// e.g. to pick a shutdown scriptpubkey. However, if we restart before the initial
+			// `ChannelMonitor` persistence completes we discard the channel, which requires that
+			// we can tell the `ChannelMonitor` never made it to disk rather than having been
+			// lost. We can only do so for a channel which never generated a `ChannelMonitorUpdate`
+			// (see `is_awaiting_initial_mon_persist`), so force-close instead. The funds are
+			// unrecoverable without a `ChannelMonitor` either way: for a V1 outbound channel
+			// the funding transaction was never broadcast, and for an inbound channel we only
+			// forgo any `push_msat` we stood to receive.
+			return (
+				Err(ChannelError::close(
+					"Got shutdown request while the initial ChannelMonitor persistence is pending"
+						.to_owned(),
+				)),
+				None,
+			);
+		}
+
 		if !script::is_bolt2_compliant(&msg.scriptpubkey, their_features) {
 			return (
 				Err(ChannelError::Warn(format!(
