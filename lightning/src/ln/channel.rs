@@ -11070,42 +11070,23 @@ where
 		self.context.blocked_monitor_updates.len()
 	}
 
-	/// Returns true if the channel is awaiting the persistence of the initial ChannelMonitor.
-	/// If the channel is outbound, this implies we have not yet broadcasted the funding
-	/// transaction. If the channel is inbound, this implies simply that the channel has not
-	/// advanced state.
-	#[rustfmt::skip]
+	/// Returns true if the channel is awaiting the persistence of the initial ChannelMonitor,
+	/// i.e. we're awaiting a monitor update but have never generated a [`ChannelMonitorUpdate`].
+	/// For a V1 outbound channel this implies we have not yet broadcasted the funding
+	/// transaction. For an inbound channel this implies simply that the channel has not
+	/// advanced state. For a dual-funded outbound channel the funding transaction may already
+	/// have been broadcast, though without a [`ChannelMonitor`] nothing in the channel is
+	/// claimable either way.
+	///
+	/// Every caller which generates a [`ChannelMonitorUpdate`] other than the initial monitor
+	/// persistence bumps `latest_monitor_update_id` first, so if we're awaiting a monitor update
+	/// and have never generated one, the initial persistence is the only persistence we can be
+	/// waiting on, whatever other state flags are set (e.g. a peer `shutdown` having been sent).
+	///
+	/// Note that a channel loaded on startup, which implies its [`ChannelMonitor`] was persisted,
+	/// keeps returning true until the `ChannelManager` has processed the resulting completion.
 	pub fn is_awaiting_initial_mon_persist(&self) -> bool {
-		if !self.is_awaiting_monitor_update() { return false; }
-		if matches!(
-			self.context.channel_state, ChannelState::AwaitingChannelReady(flags)
-			if flags.clone().clear(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY | FundedStateFlags::PEER_DISCONNECTED | FundedStateFlags::MONITOR_UPDATE_IN_PROGRESS | AwaitingChannelReadyFlags::WAITING_FOR_BATCH).is_empty()
-		) {
-			// If we're not a 0conf channel, we'll be waiting on a monitor update with only
-			// AwaitingChannelReady set, though our peer could have sent their channel_ready.
-			debug_assert!(self.context.minimum_depth.unwrap_or(1) > 0);
-			return true;
-		}
-		if self.holder_commitment_point.next_transaction_number() == INITIAL_COMMITMENT_NUMBER - 1 &&
-			self.context.counterparty_next_commitment_transaction_number == INITIAL_COMMITMENT_NUMBER - 1 {
-			// If we're a 0-conf channel, we'll move beyond AwaitingChannelReady immediately even while
-			// waiting for the initial monitor persistence. Thus, we check if our commitment
-			// transaction numbers have both been iterated only exactly once (for the
-			// funding_signed), and we're awaiting monitor update.
-			//
-			// If we got here, we shouldn't have yet broadcasted the funding transaction (as the
-			// only way to get an awaiting-monitor-update state during initial funding is if the
-			// initial monitor persistence is still pending).
-			//
-			// Because deciding we're awaiting initial broadcast spuriously could result in
-			// funds-loss (as we don't have a monitor, but have the funding transaction confirmed),
-			// we hard-assert here, even in production builds.
-			if self.funding.is_outbound() { assert!(self.funding.funding_transaction.is_some()); }
-			assert!(self.context.monitor_pending_channel_ready);
-			assert_eq!(self.context.latest_monitor_update_id, 0);
-			return true;
-		}
-		false
+		self.is_awaiting_monitor_update() && self.context.latest_monitor_update_id == 0
 	}
 
 	/// Gets the latest inbound SCID alias from our peer, or if none exists, the channel's real

@@ -17137,8 +17137,9 @@ where
 				}
 			} else if channel.is_awaiting_initial_mon_persist() {
 				// If we were persisted and shut down while the initial ChannelMonitor persistence
-				// was in-progress, we never broadcasted the funding transaction and can still
-				// safely discard the channel.
+				// was in-progress, we can still safely discard the channel: without a
+				// `ChannelMonitor` nothing in it is claimable. For a V1 outbound channel this
+				// additionally implies the funding transaction was never broadcast.
 				channel_closures.push_back((
 					events::Event::ChannelClosed {
 						channel_id: channel.context.channel_id(),
