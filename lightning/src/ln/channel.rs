@@ -692,6 +692,9 @@ macro_rules! define_state_flags {
 
 /// We declare all the states/flags here together to help determine which bits are still available
 /// to choose.
+///
+/// Note that the flags are written as part of the channel's serialization (including `QUIESCENT`
+/// while a splice awaits signatures), so the bit of an existing flag must not change.
 mod state_flags {
 	pub const OUR_INIT_SENT: u32 = 1 << 0;
 	pub const THEIR_INIT_SENT: u32 = 1 << 1;
@@ -707,9 +710,12 @@ mod state_flags {
 	pub const LOCAL_SHUTDOWN_SENT: u32 = 1 << 11;
 	pub const SHUTDOWN_COMPLETE: u32 = 1 << 12;
 	pub const WAITING_FOR_BATCH: u32 = 1 << 13;
-	pub const LOCAL_STFU_SENT: u32 = 1 << 14;
-	pub const REMOTE_STFU_SENT: u32 = 1 << 15;
-	pub const QUIESCENT: u32 = 1 << 16;
+	/// Set by LDK 0.2 when writing a channel with a splice queued waiting on quiescence. The
+	/// queued action is not read, so this flag is ignored when reading a channel and is never set.
+	pub const LEGACY_AWAITING_QUIESCENCE: u32 = 1 << 14;
+	pub const LOCAL_STFU_SENT: u32 = 1 << 15;
+	pub const REMOTE_STFU_SENT: u32 = 1 << 16;
+	pub const QUIESCENT: u32 = 1 << 17;
 }
 
 define_state_flags!(
@@ -17367,8 +17373,12 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		}
 
 		let channel_id: ChannelId = Readable::read(reader)?;
-		let channel_state = ChannelState::from_u32(Readable::read(reader)?)
-			.map_err(|_| DecodeError::InvalidValue)?;
+		let channel_state: u32 = Readable::read(reader)?;
+		// LDK 0.2 set `AWAITING_QUIESCENCE` for a splice queued waiting on quiescence. The queued
+		// action is not read anymore, so don't consider the channel quiescent for it either.
+		let channel_state =
+			ChannelState::from_u32(channel_state & !state_flags::LEGACY_AWAITING_QUIESCENCE)
+				.map_err(|_| DecodeError::InvalidValue)?;
 		let channel_value_satoshis = Readable::read(reader)?;
 
 		let latest_monitor_update_id = Readable::read(reader)?;
