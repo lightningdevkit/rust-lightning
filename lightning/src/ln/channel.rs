@@ -10125,8 +10125,10 @@ where
 		if self.is_awaiting_monitor_update() && self.context.monitor_pending_tx_signatures {
 			// Although the user may have already provided our `tx_signatures`, we must not send
 			// them if we're waiting for the monitor to durably persist the counterparty's signature
-			// for our initial commitment post-splice.
-			debug_assert!(holder_tx_signatures.is_some());
+			// for our initial commitment post-splice. Our `tx_signatures` may not be available yet
+			// here, either because we send them first and the peer sent its `tx_signatures` before
+			// receiving ours, or because an async signer has not yet returned the shared input
+			// signature.
 			log_debug!(
 				logger,
 				"Waiting for async monitor update to complete prior to releasing our tx_signatures"
