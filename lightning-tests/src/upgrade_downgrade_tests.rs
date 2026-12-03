@@ -1019,6 +1019,110 @@ fn upgrade_mid_splice_negotiation_from_0_2() {
 }
 
 #[test]
+fn upgrade_splice_awaiting_signatures_from_0_2() {
+	// Once a splice's interactive transaction construction completes, the splice persists while
+	// it awaits signatures and the channel remains quiescent across restarts. Ensure a
+	// ChannelManager written by 0.2 in that state is read by current with the splice still
+	// awaiting signatures.
+	let (node_0_ser, node_1_ser, mon_0_ser, mon_1_ser, chan_id_bytes);
+	{
+		let chanmon_cfgs = lightning_0_2_utils::create_chanmon_cfgs(2);
+		let node_cfgs = lightning_0_2_utils::create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = lightning_0_2_utils::create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = lightning_0_2_utils::create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let node_id_0 = nodes[0].node.get_our_node_id();
+		let node_id_1 = nodes[1].node.get_our_node_id();
+
+		let channel_id = lightning_0_2_utils::create_announced_chan_between_nodes_with_value(
+			&nodes, 0, 1, 100_000, 0,
+		)
+		.2;
+		chan_id_bytes = channel_id.0;
+
+		let contribution = lightning_0_2::ln::funding::SpliceContribution::SpliceOut {
+			outputs: vec![bitcoin::TxOut {
+				value: bitcoin::Amount::from_sat(1_000),
+				script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+			}],
+		};
+		// 0.2 drives the splice through the interactive transaction construction. Neither side's
+		// `commitment_signed` for the splice transaction is delivered, leaving both awaiting
+		// signatures with the channel quiescent.
+		let _ = lightning_0_2::ln::splicing_tests::negotiate_splice_tx(
+			&nodes[0],
+			&nodes[1],
+			channel_id,
+			contribution,
+		);
+		let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		assert!(matches!(msg_events[0], MessageSendEvent_0_2::UpdateHTLCs { .. }));
+
+		nodes[0].node.peer_disconnected(node_id_1);
+		nodes[1].node.peer_disconnected(node_id_0);
+
+		node_0_ser = nodes[0].node.encode();
+		node_1_ser = nodes[1].node.encode();
+		mon_0_ser = get_monitor_0_2!(nodes[0], channel_id).encode();
+		mon_1_ser = get_monitor_0_2!(nodes[1], channel_id).encode();
+	}
+
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	chanmon_cfgs[0].keys_manager.disable_all_state_policy_checks = true;
+	chanmon_cfgs[1].keys_manager.disable_all_state_policy_checks = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_a, persister_b, chain_mon_a, chain_mon_b);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_a, node_b);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let config = test_default_channel_config();
+	reload_node!(
+		nodes[0],
+		config.clone(),
+		&node_0_ser,
+		&[&mon_0_ser[..]],
+		persister_a,
+		chain_mon_a,
+		node_a
+	);
+	reload_node!(
+		nodes[1],
+		config,
+		&node_1_ser,
+		&[&mon_1_ser[..]],
+		persister_b,
+		chain_mon_b,
+		node_b
+	);
+
+	// Current reads the 0.2 splice on both nodes: one candidate still awaiting signatures.
+	let channel_id = ChannelId(chan_id_bytes);
+	for (node, expect_initiator) in nodes.iter().zip([true, false]) {
+		let channels = node.node.list_channels();
+		let details = channels.iter().find(|c| c.channel_id == channel_id).unwrap();
+		let splice = details.splice_details.as_ref().expect("pending splice");
+		assert_eq!(splice.candidates.len(), 1);
+		match &splice.candidates[0].status {
+			SpliceCandidateStatus::AwaitingSignatures { is_initiator, .. } => {
+				assert_eq!(*is_initiator, expect_initiator);
+			},
+			status => panic!("Expected AwaitingSignatures, got {status:?}"),
+		}
+	}
+
+	// The initiator contributed to the splice, so it is asked to sign the splice transaction
+	// again. The acceptor contributed nothing and cannot sign until the initiator does.
+	match get_event!(nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { channel_id: chan_id, .. } => {
+			assert_eq!(chan_id, channel_id);
+		},
+		_ => panic!(),
+	}
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+}
+
+#[test]
 fn downgrade_mid_splice_negotiation_to_0_2() {
 	// An incomplete splice negotiation does not persist, so a ChannelManager written
 	// mid-negotiation embeds synthesized `SpliceNegotiationFailed` and `DiscardFunding` events.
@@ -1180,8 +1284,9 @@ fn downgrade_queued_splice_contribution_fails_on_0_2() {
 fn upgrade_queued_splice_contribution_from_0_2() {
 	// A splice queued by LDK 0.2 while waiting on quiescence was persisted in a legacy form
 	// (SpliceInstructions) that current versions do not read: the channel loads and the queued
-	// intent is dropped.
-	let (node_0_ser, mon_0_ser, chan_id_bytes);
+	// intent is dropped. 0.2 also set its `AWAITING_QUIESCENCE` state flag for the queued splice,
+	// which must not leave the channel stuck believing it is quiescent.
+	let (node_0_ser, node_1_ser, mon_0_ser, mon_1_ser, chan_id_bytes);
 	{
 		let chanmon_cfgs = lightning_0_2_utils::create_chanmon_cfgs(2);
 		let node_cfgs = lightning_0_2_utils::create_node_cfgs(2, &chanmon_cfgs);
@@ -1209,17 +1314,38 @@ fn upgrade_queued_splice_contribution_from_0_2() {
 		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
 		node_0_ser = nodes[0].node.encode();
+		node_1_ser = nodes[1].node.encode();
 		mon_0_ser = get_monitor_0_2!(nodes[0], channel_id).encode();
+		mon_1_ser = get_monitor_0_2!(nodes[1], channel_id).encode();
 	}
 
 	let mut chanmon_cfgs = create_chanmon_cfgs(2);
 	chanmon_cfgs[0].keys_manager.disable_all_state_policy_checks = true;
+	chanmon_cfgs[1].keys_manager.disable_all_state_policy_checks = true;
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let (persister, chain_mon, new_node);
+	let (persister_a, persister_b, chain_mon_a, chain_mon_b);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_a, node_b);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let config = test_default_channel_config();
-	reload_node!(nodes[0], config, &node_0_ser, &[&mon_0_ser[..]], persister, chain_mon, new_node);
+	reload_node!(
+		nodes[0],
+		config.clone(),
+		&node_0_ser,
+		&[&mon_0_ser[..]],
+		persister_a,
+		chain_mon_a,
+		node_a
+	);
+	reload_node!(
+		nodes[1],
+		config,
+		&node_1_ser,
+		&[&mon_1_ser[..]],
+		persister_b,
+		chain_mon_b,
+		node_b
+	);
 
 	// The 0.2 queued splice is dropped without generating any events; no splice is pending.
 	let channel_id = ChannelId(chan_id_bytes);
@@ -1227,6 +1353,13 @@ fn upgrade_queued_splice_contribution_from_0_2() {
 	let details = channels.iter().find(|c| c.channel_id == channel_id).unwrap();
 	assert!(details.splice_details.is_none());
 	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// With the queued splice gone, the channel is not waiting on quiescence and remains usable.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+	send_payment(&nodes[0], &[&nodes[1]], 100_000);
 }
 
 #[test]
