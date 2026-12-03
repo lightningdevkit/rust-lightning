@@ -3328,10 +3328,26 @@ macro_rules! locked_close_channel {
 		let alias_removed = $self.outbound_scid_aliases.lock().unwrap().remove(&$chan_context.outbound_scid_alias());
 		debug_assert!(alias_removed);
 	}};
-	($self: ident, $peer_state: expr, $funded_chan: expr, $shutdown_res_mut: expr, FUNDED) => {{
+	($self: ident, $peer_state: expr, $funded_chan: expr, $shutdown_res_mut: expr, $initial_mon_persist_pending: expr, FUNDED) => {{
 		if let Some((_, funding_txo, _, update)) = $shutdown_res_mut.monitor_update.take() {
 			handle_new_monitor_update!($self, funding_txo, update, $peer_state,
 				$funded_chan.context, REMAIN_LOCKED_UPDATE_ACTIONS_PROCESSED_LATER);
+			if $initial_mon_persist_pending {
+				// The closing update was handed to the `chain::Watch` above so that the
+				// `ChannelMonitor` it holds gets closed, but we don't track it as in-flight.
+				// If we restart before the initial `ChannelMonitor` persistence completes
+				// there is no `ChannelMonitor` to replay it against, which we'd have to
+				// treat as a lost `ChannelMonitor` and refuse to load, rather than forgetting
+				// the channel like we do for one which is still open. If the initial
+				// `ChannelMonitor` is persisted but the update is not, we'll see a
+				// `ChannelMonitor` without a channel on startup and close it again.
+				let logger = WithChannelContext::from(&$self.logger, &$funded_chan.context, None);
+				log_debug!(
+					logger,
+					"Not tracking closing update, initial ChannelMonitor persistence is pending"
+				);
+				$peer_state.in_flight_monitor_updates.remove(&$funded_chan.context.channel_id());
+			}
 		}
 		// If there's a possibility that we need to generate further monitor updates for this
 		// channel, we need to store the last update_id of it. However, we don't want to insert
@@ -3414,7 +3430,8 @@ macro_rules! convert_channel_err {
 			)
 		};
 		let mut locked_close = |shutdown_res_mut: &mut ShutdownResult, funded_channel: &mut FundedChannel<_>| {
-			locked_close_channel!($self, $peer_state, funded_channel, shutdown_res_mut, FUNDED);
+			// A cooperative close never generates a `ChannelMonitorUpdate`.
+			locked_close_channel!($self, $peer_state, funded_channel, shutdown_res_mut, false, FUNDED);
 		};
 		let (close, mut err) =
 			convert_channel_err!($self, $peer_state, reason, $funded_channel, do_close, locked_close, chan_id, _internal);
@@ -3424,6 +3441,14 @@ macro_rules! convert_channel_err {
 	} };
 	($self: ident, $peer_state: expr, $err: expr, $funded_channel: expr, FUNDED_CHANNEL) => { {
 		let chan_id = $funded_channel.context.channel_id();
+		// If the initial `ChannelMonitor` persistence is still pending we can't track the
+		// closing `ChannelMonitorUpdate` as in-flight. Until we process background events on
+		// startup this cannot be the case as all channels we loaded have a persisted
+		// `ChannelMonitor` (even if they have yet to be told), and the closing update is queued
+		// as a background event which relies on it being tracked. This has to be checked before
+		// `force_shutdown`, which generates the closing update.
+		let initial_mon_persist_pending = $funded_channel.is_awaiting_initial_mon_persist()
+			&& $self.background_events_processed_since_startup.load(Ordering::Acquire);
 		let mut do_close = |reason| {
 			(
 				$funded_channel.force_shutdown(reason),
@@ -3431,7 +3456,7 @@ macro_rules! convert_channel_err {
 			)
 		};
 		let mut locked_close = |shutdown_res_mut: &mut ShutdownResult, funded_channel: &mut FundedChannel<_>| {
-			locked_close_channel!($self, $peer_state, funded_channel, shutdown_res_mut, FUNDED);
+			locked_close_channel!($self, $peer_state, funded_channel, shutdown_res_mut, initial_mon_persist_pending, FUNDED);
 		};
 		convert_channel_err!($self, $peer_state, $err, $funded_channel, do_close, locked_close, chan_id, _internal)
 	} };
