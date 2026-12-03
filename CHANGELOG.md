@@ -47,6 +47,10 @@ GitHub regularly.
  * Log output has been updated to avoid including the peer, channel, and payment
    data which also appear in the structured `Record`. Please ensure you log the
    structured `Record` data along with the text itself (#4217, #4228).
+ * `ChannelManager::pay_for_bolt12_invoice` was added, deprecating
+   `UserConfig::manually_handle_bolt12_invoices` and
+   `send_payment_for_bolt12_invoice` (#4812, #5617).
+ * `ChannelConfig::{inbound,outbound}_splice_min_depth` have been added (#5566).
  * BOLT 12 payments can now receive arbitrary `payment_metadata` similar to BOLT
    11. The `MessageRouter` or `Router` can insert data into the
    `payment_metadata` map. It can then be read from
@@ -71,7 +75,7 @@ GitHub regularly.
    `TransactionType` for additional context (#4353, #4393, #4570).
  * `lightning_net_tokio::tor_connect_outbound` was added (#4305).
  * `Event::PaymentForwarded` now contains a list of previous/next HTLCs, in
-   preparation for future support for trampoline forwards (#4304, #4767, #4793).
+   preparation for future support for trampoline forwards (#4304, #4767, etc).
  * `lightning-background-processor` now calls
    `ChainMonitor::archive_fully_resolved_channel_monitors` regularly (#4288).
  * `ChannelHandshakeConfig::max_inbound_htlc_value_in_flight_percent_of_channel`
@@ -114,9 +118,9 @@ GitHub regularly.
    not accept payments over blinded paths created by prior versions. Note that
    this does *not* invalidate existing BOLT 12 offers (#4126).
  * A pending `Event::DiscardFunding` with `FundingInfo::Contribution` will be
-   dropped on downgrade to 0.2 (#4919).
+   dropped on downgrade to 0.2 (#4920).
  * An LDK 0.2 `Event::SpliceFailed` is read by 0.3 as `SpliceNegotiationFailed`
-   with `NegotiationFailureReason::Unknown` and no `contribution` (#4919).
+   with `NegotiationFailureReason::Unknown` and no `contribution` (#4920).
  * HTLCs which were first received on an LDK version prior to LDK 0.2 will no
    longer be intercepted. Instead, they will be handled as if they were not
    intercepted and be forwarded/failed automatically (#4300).
@@ -140,10 +144,13 @@ GitHub regularly.
 ## Performance Improvements
  * `MonitorUpdatingPersisterAsync::read_all_channel_monitors_with_updates` now
    reads monitors and updates in parallel to speed up startup (#4147, #4921).
+ * `NetworkGraph` serialization is now faster (#5317).
+ * `MonitorUpdatingPersisterAsync` now cleans up updates in batches (#5548).
  * `lightning-block-sync::init::synchronize_listeners` has additional
    parallelism and caching (#4266).
 
 ## Bug Fixes
+ * Numerous bugs related to splicing were fixed.
  * 0-conf channels which see a reorg immediately after their funding transaction
    confirms are no longer immediately closed (#4231).
  * Gossip about our channels is now forwarded to all peers even those who signal
@@ -159,9 +166,9 @@ GitHub regularly.
    the `ChannelMonitor` relying on the chain sync logic to provide funding
    transaction confirmation updates as a side effect of
    `ChannelManager::get_relevant_txids` (#4943).
- * Stream write failures when serializing a `ChannelManager` no longer results
-   in spurious `Event::SpliceNegotiationFailed`s and `Event::DiscardFunding`s
-   for still-active splices (#4902).
+ * `ChannelManager` no longer fails to deserialize in the presence of channels
+   which are not supported by the local `UserConfig`, but which are supported by
+   LDK (#5687).
 
 
 # 0.2.8 - Nov 10, 2026 - "Rising Tide"
