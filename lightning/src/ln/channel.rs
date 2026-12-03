@@ -3849,8 +3849,13 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	/// To ensure we don't send a `closing_signed` too early, we track this state here, waiting
 	/// until we see a `commitment_signed` before doing so.
 	///
-	/// We don't bother to persist this - we anticipate this state won't last longer than a few
-	/// milliseconds, so any accidental force-closes here should be exceedingly rare.
+	/// This is also our only record that our latest holder commitment does not yet reflect an
+	/// update (including an HTLC we added) that our counterparty's `revoke_and_ack` committed,
+	/// which `is_waiting_on_peer_pending_channel_update` relies on to avoid becoming quiescent.
+	///
+	/// As our counterparty decides how long this state lasts, it must be persisted. Otherwise,
+	/// they could withhold their `commitment_signed` until we restart and have us negotiate a
+	/// splice while our holder commitment is still missing the update.
 	expecting_peer_commitment_signed: bool,
 
 	/// Either the height at which this channel was created or the height at which it was last
@@ -17284,6 +17289,8 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 
 		let monitor_pending_tx_signatures =
 			self.context.monitor_pending_tx_signatures.then_some(());
+		let expecting_peer_commitment_signed =
+			self.context.expecting_peer_commitment_signed.then_some(());
 
 		write_tlv_fields!(writer, {
 			(0, self.context.announcement_sigs, option),
@@ -17345,6 +17352,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			(75, inbound_committed_update_adds, optional_vec),
 			(77, holding_cell_accountable_flags, optional_vec), // Added in 0.3
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 		});
 
 		Ok(())
@@ -17736,6 +17744,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut pending_outbound_accountable: Option<Vec<bool>> = None;
 
 		let mut monitor_pending_tx_signatures: Option<()> = None;
+		let mut expecting_peer_commitment_signed: Option<()> = None;
 
 		read_tlv_fields!(reader, {
 			(0, announcement_sigs, option),
@@ -17790,6 +17799,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			(75, inbound_committed_update_adds_opt, optional_vec),
 			(77, holding_cell_accountable, optional_vec), // Added in 0.3
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -18194,7 +18204,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				last_sent_closing_fee: None,
 				last_received_closing_sig: None,
 				pending_counterparty_closing_signed: None,
-				expecting_peer_commitment_signed: false,
+				expecting_peer_commitment_signed: expecting_peer_commitment_signed.is_some(),
 				closing_fee_limits: None,
 				target_closing_feerate_sats_per_kw,
 
