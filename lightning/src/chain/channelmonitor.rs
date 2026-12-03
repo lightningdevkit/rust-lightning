@@ -254,14 +254,57 @@ pub struct HTLCUpdate {
 	pub(crate) payment_hash: PaymentHash,
 	pub(crate) payment_preimage: Option<PaymentPreimage>,
 	pub(crate) source: HTLCSource,
+	/// The value of the HTLC in satoshis.
+	///
+	/// For forwarded HTLCs failed after the counterparty failed them before the channel was
+	/// force-closed (or when reading an update serialized without this field by LDK 0.2.7 or
+	/// 0.2.8), this is derived from [`Self::source`] and therefore reflects the inbound HTLC
+	/// amount (or `0` if unavailable) rather than the outbound amount.
 	pub(crate) htlc_value_satoshis: u64,
 }
-impl_writeable_tlv_based!(HTLCUpdate, {
-	(0, payment_hash, required),
-	(1, htlc_value_satoshis, required),
-	(2, source, required),
-	(4, payment_preimage, option),
-});
+
+impl Writeable for HTLCUpdate {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		write_tlv_fields!(writer, {
+			(0, self.payment_hash, required),
+			(1, self.htlc_value_satoshis, required),
+			(2, self.source, required),
+			(4, self.payment_preimage, option),
+		});
+		Ok(())
+	}
+}
+
+impl Readable for HTLCUpdate {
+	fn read<R: io::Read>(reader: &mut R) -> Result<Self, DecodeError> {
+		let mut payment_hash = RequiredWrapper(None);
+		let mut htlc_value_satoshis = None;
+		let mut source = RequiredWrapper(None);
+		let mut payment_preimage = None;
+		read_tlv_fields!(reader, {
+			(0, payment_hash, required),
+			(1, htlc_value_satoshis, option),
+			(2, source, required),
+			(4, payment_preimage, option),
+		});
+		let source = source.0.unwrap();
+		// LDK 0.2.7 and 0.2.8 omit `htlc_value_satoshis` when failing an HTLC which the
+		// counterparty failed before the channel was force-closed.
+		let htlc_value_satoshis = htlc_value_satoshis.unwrap_or_else(|| {
+			let htlc_value_msat = match &source {
+				HTLCSource::OutboundRoute { first_hop_htlc_msat, .. } => Some(*first_hop_htlc_msat),
+				_ => source.inbound_htlc_amount_msat(),
+			};
+			htlc_value_msat.unwrap_or(0) / 1000
+		});
+		Ok(Self {
+			payment_hash: payment_hash.0.unwrap(),
+			payment_preimage,
+			source,
+			htlc_value_satoshis,
+		})
+	}
+}
 
 /// If an output goes from claimable only by us to claimable by us or our counterparty within this
 /// many blocks, we consider it pinnable for the purposes of aggregating claims in a single
