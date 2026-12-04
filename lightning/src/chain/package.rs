@@ -1132,6 +1132,12 @@ pub struct PackageTemplate {
 	// (either claimed output value or external utxo), it will keep increasing until holder
 	// or counterparty successful claim.
 	feerate_previous: u64,
+	// Whether the claim we previously built for this package was evicted by a confirmed
+	// competing spend of some of its inputs. If so, the next claim is fresh rather than an
+	// RBF replacement of the evicted one: it should be funded at the current fee estimate,
+	// though never below `feerate_previous`, and without the bump an RBF replacement would
+	// require. Reset once a claim is successfully built at a new feerate.
+	previous_claim_evicted: bool,
 	// Cache of next height at which fee-bumping and rebroadcast will be attempted. In
 	// the future, we might abstract it to an observed mempool fluctuation.
 	height_timer: u32,
@@ -1142,6 +1148,7 @@ impl PartialEq for PackageTemplate {
 		if self.inputs != o.inputs
 			|| self.malleability != o.malleability
 			|| self.feerate_previous != o.feerate_previous
+			|| self.previous_claim_evicted != o.previous_claim_evicted
 			|| self.height_timer != o.height_timer
 		{
 			return false;
@@ -1257,6 +1264,7 @@ impl PackageTemplate {
 	}
 	pub(crate) fn set_feerate(&mut self, new_feerate: u64) {
 		self.feerate_previous = new_feerate;
+		self.previous_claim_evicted = false;
 	}
 	pub(crate) fn timer(&self) -> u32 {
 		self.height_timer
@@ -1290,12 +1298,16 @@ impl PackageTemplate {
 							malleability: PackageMalleability::Malleable(cluster),
 							counterparty_spendable_height: self.counterparty_spendable_height,
 							feerate_previous,
+							previous_claim_evicted: true,
 							height_timer,
 						});
 						return false;
 					}
 					return true;
 				});
+				if split_package.is_some() {
+					self.previous_claim_evicted = true;
+				}
 				return split_package;
 			},
 			_ => {
@@ -1530,6 +1542,36 @@ impl PackageTemplate {
 		}
 		// If old feerate is 0, first iteration of this claim, use normal fee calculation
 		let (new_fee, feerate) = if self.feerate_previous != 0 {
+			if self.previous_claim_evicted {
+				// Our previous claim was evicted by a confirmed competing spend of some of our
+				// inputs, so this claim is fresh rather than an RBF replacement of it. Fund it
+				// at the current fee estimate, but never below where we were, and without the
+				// bump an RBF replacement would require.
+				if let Some((new_fee, new_feerate)) = compute_fee_from_spent_amounts(
+					input_amounts, predicted_weight, conf_target, fee_estimator, logger,
+				) {
+					if new_feerate >= self.feerate_previous {
+						return Some((cmp::max(input_amounts.saturating_sub(new_fee), dust_limit_sats), new_feerate));
+					}
+				}
+				// The current estimate is below where we were (or cannot fund a claim at all),
+				// so fund the fresh claim at the previous feerate instead, if the remaining
+				// inputs can still afford it.
+				let previous_fee = self.feerate_previous * predicted_weight / 1000;
+				let remaining_output_amount = input_amounts.saturating_sub(previous_fee);
+				if remaining_output_amount >= dust_limit_sats {
+					return Some((remaining_output_amount, self.feerate_previous));
+				}
+				// Even the previous feerate is unaffordable for the remaining inputs, so fund
+				// the fresh claim at the maximal feerate that still meets the dust limit rather
+				// than not claiming at all.
+				let max_feerate = (input_amounts - dust_limit_sats) * 1000 / predicted_weight;
+				if max_feerate == 0 {
+					log_warn!(logger, "Can't claim package inputs: input amount {} cannot cover both a fee and the dust threshold {}", input_amounts, dust_limit_sats);
+					return None;
+				}
+				return Some((dust_limit_sats, max_feerate));
+			}
 			feerate_bump(
 				predicted_weight, input_amounts, dust_limit_sats, self.feerate_previous,
 				feerate_strategy, conf_target, fee_estimator, logger,
@@ -1606,6 +1648,7 @@ impl PackageTemplate {
 			malleability,
 			counterparty_spendable_height,
 			feerate_previous: 0,
+			previous_claim_evicted: false,
 			height_timer: 0,
 		}
 	}
@@ -1623,7 +1666,10 @@ impl Writeable for PackageTemplate {
 			(2, self.feerate_previous, required),
 			// Prior to 0.1, the height at which the package's inputs were mined, but was always unused
 			(4, 0u32, required),
-			(6, self.height_timer, required)
+			(6, self.height_timer, required),
+			// An odd field type, and only written when set, so that versions which don't know
+			// this field can always still read the monitor.
+			(9, self.previous_claim_evicted.then_some(true), option)
 		});
 		Ok(())
 	}
@@ -1645,12 +1691,14 @@ impl Readable for PackageTemplate {
 		let mut counterparty_spendable_height = 0;
 		let mut feerate_previous = 0;
 		let mut height_timer = None;
+		let mut previous_claim_evicted = None;
 		let mut _height_original: Option<u32> = None;
 		read_tlv_fields!(reader, {
 			(0, counterparty_spendable_height, required),
 			(2, feerate_previous, required),
 			(4, _height_original, option), // Written with a dummy value since 0.1
 			(6, height_timer, option),
+			(9, previous_claim_evicted, option),
 		});
 		for (_, input) in &inputs {
 			if let PackageSolvingData::RevokedHTLCOutput(RevokedHTLCOutput { htlc, .. }) = input {
@@ -1669,6 +1717,7 @@ impl Readable for PackageTemplate {
 			malleability,
 			counterparty_spendable_height,
 			feerate_previous,
+			previous_claim_evicted: previous_claim_evicted.unwrap_or(false),
 			height_timer: height_timer.unwrap_or(0),
 		})
 	}
@@ -2142,14 +2191,79 @@ mod tests {
 		assert!(package_one.merge_package(package_three, 1000).is_ok());
 		assert_eq!(package_one.outpoints().len(), 3);
 
+		package_one.set_feerate(1100);
 		if let Some(split_package) = package_one.split_package(&BitcoinOutPoint { txid: fake_txid(1), vout: 1 }) {
-			// Packages attributes should be identical
+			// Package attributes should be carried over to the split-off package, including the
+			// feerate the evicted claim was funded at.
 			assert!(split_package.is_malleable());
 			assert_eq!(split_package.counterparty_spendable_height, package_one.counterparty_spendable_height);
-			assert_eq!(split_package.feerate_previous, package_one.feerate_previous);
+			assert_eq!(split_package.feerate_previous, 1100);
 			assert_eq!(split_package.height_timer, package_one.height_timer);
 		} else { panic!(); }
 		assert_eq!(package_one.outpoints().len(), 2);
+		// The split-off input was confirmed as spent by a competing transaction, invalidating the
+		// aggregate claim we had built for all inputs. The remaining inputs are claimed by a fresh
+		// transaction funded at least at the feerate we were paying, without the bump an RBF
+		// replacement would require.
+		assert_eq!(package_one.feerate_previous, 1100);
+		assert!(package_one.previous_claim_evicted);
+	}
+
+	#[test]
+	#[rustfmt::skip]
+	fn test_package_output_fresh_after_split() {
+		let received_outp_one = dumb_counterparty_received_output!(100_000_000, 1100, ChannelTypeFeatures::only_static_remote_key());
+		let received_outp_two = dumb_counterparty_received_output!(100_000_000, 1100, ChannelTypeFeatures::only_static_remote_key());
+
+		let mut package = PackageTemplate::build_package(fake_txid(1), 0, received_outp_one, 1100);
+		package.merge_package(PackageTemplate::build_package(fake_txid(1), 1, received_outp_two, 1100), 1000).unwrap();
+		package.set_feerate(1100);
+		package.split_package(&BitcoinOutPoint { txid: fake_txid(1), vout: 1 });
+		assert!(package.previous_claim_evicted);
+
+		let logger = TestLogger::new();
+		let confirmation_target = ConfirmationTarget::UrgentOnChainSweep;
+		let predicted_weight = package.package_weight(&ScriptBuf::new());
+		let input_amounts = package.package_amount();
+
+		{
+			// The fee estimate dropped since the evicted claim was funded at 1100 s/kWU, so the
+			// fresh claim is still funded at 1100 s/kWU rather than restarting at the estimate
+			// or bumping 1100 by 25% as an RBF replacement would.
+			let fee_estimator = LowerBoundedFeeEstimator::new(&TestFeeEstimator { sat_per_kw: FEERATE_FLOOR_SATS_PER_KW });
+			let (output_value, feerate) = package.compute_package_output(
+				predicted_weight, 546, &FeerateStrategy::ForceBump,
+				confirmation_target, &fee_estimator, &logger,
+			).unwrap();
+			assert_eq!(feerate, 1100);
+			assert_eq!(output_value, input_amounts - 1100 * predicted_weight / 1000);
+		}
+
+		{
+			// The fee estimate rose above where we were, so the fresh claim is funded at it.
+			let fee_estimator = LowerBoundedFeeEstimator::new(&TestFeeEstimator { sat_per_kw: 2000 });
+			let (output_value, feerate) = package.compute_package_output(
+				predicted_weight, 546, &FeerateStrategy::ForceBump,
+				confirmation_target, &fee_estimator, &logger,
+			).unwrap();
+			assert_eq!(feerate, core::cmp::min(2000, (input_amounts / 2) * 1000 / predicted_weight));
+			assert_eq!(output_value, input_amounts - feerate * predicted_weight / 1000);
+		}
+
+		{
+			// The evicted claim was funded at a feerate the remaining inputs cannot afford, so
+			// the fresh claim is funded at the maximal feerate that still meets the dust limit,
+			// with its output clamped down to it.
+			package.set_feerate(1_000_000_000);
+			package.previous_claim_evicted = true;
+			let fee_estimator = LowerBoundedFeeEstimator::new(&TestFeeEstimator { sat_per_kw: FEERATE_FLOOR_SATS_PER_KW });
+			let (output_value, feerate) = package.compute_package_output(
+				predicted_weight, 546, &FeerateStrategy::ForceBump,
+				confirmation_target, &fee_estimator, &logger,
+			).unwrap();
+			assert_eq!(feerate, (input_amounts - 546) * 1000 / predicted_weight);
+			assert_eq!(output_value, 546);
+		}
 	}
 
 	#[test]
