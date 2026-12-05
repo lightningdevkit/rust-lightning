@@ -4752,12 +4752,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		let their_per_commitment_point = PublicKey::from_secret_key(
 			&self.onchain_tx_handler.secp_ctx, &per_commitment_key);
 
-		let revocation_pubkey = RevocationKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,
-			&self.holder_revocation_basepoint, &their_per_commitment_point);
-		let delayed_key = DelayedPaymentKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,
-			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key, &their_per_commitment_point);
-		let revokeable_redeemscript = chan_utils::get_revokeable_redeemscript(&revocation_pubkey,
-			self.counterparty_commitment_params.on_counterparty_tx_csv, &delayed_key);
+		let revokeable_redeemscript =
+			self.counterparty_revokable_redeemscript(&their_per_commitment_point);
 
 		let commitment_txid = &justice_tx.input[input_idx].previous_output.txid;
 		// Since there may be multiple counterparty commitment transactions for the same commitment
@@ -4797,6 +4793,26 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		self.current_holder_commitment_number
 	}
 
+	/// Returns the redeemscript of the revocable output which the counterparty's commitment
+	/// transaction and its second-stage HTLC transactions pay to for `per_commitment_point`.
+	fn counterparty_revokable_redeemscript(&self, per_commitment_point: &PublicKey) -> ScriptBuf {
+		let revocation_pubkey = RevocationKey::from_basepoint(
+			&self.onchain_tx_handler.secp_ctx,
+			&self.holder_revocation_basepoint,
+			per_commitment_point,
+		);
+		let delayed_key = DelayedPaymentKey::from_basepoint(
+			&self.onchain_tx_handler.secp_ctx,
+			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key,
+			per_commitment_point,
+		);
+		chan_utils::get_revokeable_redeemscript(
+			&revocation_pubkey,
+			self.counterparty_commitment_params.on_counterparty_tx_csv,
+			&delayed_key,
+		)
+	}
+
 	/// Attempts to claim a counterparty commitment transaction's outputs using the revocation key and
 	/// data in counterparty_claimable_outpoints. Will directly claim any HTLC outputs which expire at a
 	/// height > height + CLTV_SHARED_CLAIM_BUFFER. In any case, will install monitoring for
@@ -4833,11 +4849,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			let secret = self.get_secret(commitment_number).unwrap();
 			let per_commitment_key = ignore_error!(SecretKey::from_slice(&secret));
 			let per_commitment_point = PublicKey::from_secret_key(&self.onchain_tx_handler.secp_ctx, &per_commitment_key);
-			let revocation_pubkey = RevocationKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,  &self.holder_revocation_basepoint, &per_commitment_point,);
-			let delayed_key = DelayedPaymentKey::from_basepoint(&self.onchain_tx_handler.secp_ctx, &self.counterparty_commitment_params.counterparty_delayed_payment_base_key, &PublicKey::from_secret_key(&self.onchain_tx_handler.secp_ctx, &per_commitment_key));
-
-			let revokeable_redeemscript = chan_utils::get_revokeable_redeemscript(&revocation_pubkey, self.counterparty_commitment_params.on_counterparty_tx_csv, &delayed_key);
-			let revokeable_p2wsh = revokeable_redeemscript.to_p2wsh();
+			let revokeable_p2wsh =
+				self.counterparty_revokable_redeemscript(&per_commitment_point).to_p2wsh();
 
 			// First, process non-htlc outputs (to_holder & to_counterparty)
 			for (idx, outp) in commitment_tx.output.iter().enumerate() {
@@ -5017,22 +5030,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			None => return (claimable_outpoints, to_counterparty_output_info),
 		};
 
-		let revocation_pubkey = RevocationKey::from_basepoint(
-			&self.onchain_tx_handler.secp_ctx,
-			&self.holder_revocation_basepoint,
-			&per_commitment_point,
-		);
-		let delayed_key = DelayedPaymentKey::from_basepoint(
-			&self.onchain_tx_handler.secp_ctx,
-			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key,
-			&per_commitment_point,
-		);
-		let revokeable_p2wsh = chan_utils::get_revokeable_redeemscript(
-			&revocation_pubkey,
-			self.counterparty_commitment_params.on_counterparty_tx_csv,
-			&delayed_key,
-		)
-		.to_p2wsh();
+		let revokeable_p2wsh =
+			self.counterparty_revokable_redeemscript(&per_commitment_point).to_p2wsh();
 		for (idx, outp) in tx.output.iter().enumerate() {
 			if outp.script_pubkey == revokeable_p2wsh {
 				to_counterparty_output_info =
