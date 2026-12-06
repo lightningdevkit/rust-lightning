@@ -1845,6 +1845,16 @@ where
 
 		if let Some(peer_mutex) = peers.get(peer_descriptor) {
 			let mut read_pos = 0;
+			macro_rules! stash_remaining_read_bytes {
+				($peer: expr) => {{
+					let peer = $peer;
+					let mut remaining = data[read_pos..].to_vec();
+					if let Some(deferred) = peer.stashed_read_data.take() {
+						remaining.extend_from_slice(&deferred);
+					}
+					peer.stashed_read_data = Some(remaining);
+				}};
+			}
 			// When a gossip message was stashed because the routing message handler's processing
 			// queue was high, it is handled on the first iteration of this loop, before any
 			// stashed bytes, so we run the loop once even if there are no stashed bytes.
@@ -2154,11 +2164,7 @@ where
 								if let Some(plaintext) = stashed_gossip_msg {
 									log_gossip!(logger, "Routing message handler processing queue is high, stashing gossip message");
 									peer.stashed_gossip_msg = Some(plaintext);
-									let mut remaining = data[read_pos..].to_vec();
-									if let Some(deferred) = peer.stashed_read_data.take() {
-										remaining.extend_from_slice(&deferred);
-									}
-									peer.stashed_read_data = Some(remaining);
+									stash_remaining_read_bytes!(peer);
 									self.gossip_blocked_peers
 										.lock()
 										.unwrap()
@@ -2194,11 +2200,7 @@ where
 							None,
 						);
 						log_trace!(logger, "Outbound buffer for peer exceeds the size limit, stashing remaining read bytes");
-						let mut remaining = data[read_pos..].to_vec();
-						if let Some(deferred) = peer.stashed_read_data.take() {
-							remaining.extend_from_slice(&deferred);
-						}
-						peer.stashed_read_data = Some(remaining);
+						stash_remaining_read_bytes!(peer);
 						break;
 					}
 				}
