@@ -3558,19 +3558,19 @@ fn do_test_shutdown_without_init_mon(outbound: bool, persisted_update_id: Option
 	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
 
 	let node_ser = nodes[node].node.encode();
-	let mons: &[&[u8]] = match persisted_update_id {
+	let mons = match persisted_update_id {
 		None => {
 			// The test framework checks that watched_txn/outputs match the monitor set, which
 			// they will not, so we have to clear them here.
 			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
 			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
-			&[]
+			Vec::new()
 		},
-		Some(0) => &[&initial_mon_ser],
-		Some(1) => &[&closed_mon_ser],
+		Some(0) => vec![&initial_mon_ser[..]],
+		Some(1) => vec![&closed_mon_ser[..]],
 		_ => panic!(),
 	};
-	reload_node!(nodes[node], &node_ser, mons, persister, new_chain_monitor, node_reload);
+	reload_node!(nodes[node], &node_ser, &mons, persister, new_chain_monitor, node_reload);
 	nodes[node].node.test_process_background_events();
 	if persisted_update_id == Some(0) {
 		check_added_monitors(&nodes[node], 1);
@@ -3655,19 +3655,19 @@ fn do_test_close_without_init_mon(
 	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
 
 	let node_ser = nodes[node].node.encode();
-	let mons: &[&[u8]] = match persisted_update_id {
+	let mons = match persisted_update_id {
 		None => {
 			// The test framework checks that watched_txn/outputs match the monitor set, which
 			// they will not, so we have to clear them here.
 			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
 			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
-			&[]
+			Vec::new()
 		},
-		Some(0) => &[&initial_mon_ser],
-		Some(1) => &[&closed_mon_ser],
+		Some(0) => vec![&initial_mon_ser[..]],
+		Some(1) => vec![&closed_mon_ser[..]],
 		_ => panic!(),
 	};
-	reload_node!(nodes[node], &node_ser, mons, persister, new_chain_monitor, node_reload);
+	reload_node!(nodes[node], &node_ser, &mons, persister, new_chain_monitor, node_reload);
 	nodes[node].node.test_process_background_events();
 	if persisted_update_id == Some(0) {
 		check_added_monitors(&nodes[node], 1);
