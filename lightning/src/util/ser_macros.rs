@@ -354,7 +354,7 @@ macro_rules! _check_decoded_tlv_order {
 		}
 	}};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, (required, explicit_type: $fieldty: ty)) => {{
-		_check_decoded_tlv_order!($last_seen_type, $typ, $type, $field, required);
+		$crate::_check_decoded_tlv_order!($last_seen_type, $typ, $type, $field, required);
 	}};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, required_vec) => {{
 		$crate::_check_decoded_tlv_order!($last_seen_type, $typ, $type, $field, required);
@@ -366,7 +366,7 @@ macro_rules! _check_decoded_tlv_order {
 		// no-op
 	}};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, upgradable_required) => {{
-		_check_decoded_tlv_order!($last_seen_type, $typ, $type, $field, required)
+		$crate::_check_decoded_tlv_order!($last_seen_type, $typ, $type, $field, required)
 	}};
 	($last_seen_type: expr, $typ: expr, $type: expr, $field: ident, upgradable_option) => {{
 		// no-op
@@ -439,13 +439,13 @@ macro_rules! _check_missing_tlv {
 		}
 	}};
 	($last_seen_type: expr, $type: expr, $field: ident, (required, explicit_type: $fieldty: ty)) => {{
-		_check_missing_tlv!($last_seen_type, $type, $field, required);
+		$crate::_check_missing_tlv!($last_seen_type, $type, $field, required);
 	}};
 	($last_seen_type: expr, $type: expr, $field: ident, optional_vec) => {{
 		// no-op
 	}};
 	($last_seen_type: expr, $type: expr, $field: ident, upgradable_required) => {{
-		_check_missing_tlv!($last_seen_type, $type, $field, required)
+		$crate::_check_missing_tlv!($last_seen_type, $type, $field, required)
 	}};
 	($last_seen_type: expr, $type: expr, $field: ident, upgradable_option) => {{
 		// no-op
@@ -1113,8 +1113,10 @@ macro_rules! _decode_and_build {
 /// If `$fieldty` is `(static_value, $static)`, then `$field` will be set to `$static`.
 /// If `$fieldty` is `option`, then `$field` is optional field.
 /// If `$fieldty` is `upgradable_option`, then `$field` is optional and read via [`MaybeReadable`].
-/// If `$fieldty` is `upgradable_required`, then `$field` is stored as an [`Option`] and read via
-///    [`MaybeReadable`], requiring the TLV to be present.
+/// If `$fieldty` is `upgradable_required`, then `$field` is read via [`MaybeReadable`], requiring the
+///    TLV to be present. Note that this can only be used with [`impl_ser_tlv_based_upgradable`], as
+///    the [`Readable`] implementation generated here cannot return `None` for a value written by a
+///    newer version.
 /// If `$fieldty` is `optional_vec`, then `$field` is a [`Vec`], which needs to have its individual elements serialized.
 ///    Note that for `optional_vec` no bytes are written if the vec is empty
 /// If `$fieldty` is `retired`, then `$field` names a field which a previous version wrote at this
@@ -1160,8 +1162,74 @@ macro_rules! _decode_and_build {
 /// [`MaybeReadable`]: crate::util::ser::MaybeReadable
 /// [`Writeable`]: crate::util::ser::Writeable
 /// [`Vec`]: crate::prelude::Vec
+/// [`impl_ser_tlv_based_upgradable`]: crate::impl_ser_tlv_based_upgradable
 #[macro_export]
 macro_rules! impl_ser_tlv_based {
+	($st: ident, {$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}) => {
+		$crate::_impl_writeable_tlv_based_struct!($st, {$(($type, $field, $fieldty)),*});
+
+		impl $crate::util::ser::Readable for $st {
+			fn read<R: $crate::io::Read>(reader: &mut R) -> Result<Self, $crate::ln::msgs::DecodeError> {
+				Ok($crate::_decode_and_build!(reader, Self, {$(($type, $field, $fieldty)),*}))
+			}
+		}
+	}
+}
+
+/// Implements [`MaybeReadable`]/[`Writeable`] for a struct storing it as a set of TLVs, taking the
+/// same fields as [`impl_ser_tlv_based`] and writing them identically.
+///
+/// The struct is read as `None` if one of its `upgradable_required` fields is read as `None`, i.e.,
+/// if that field holds something written by a later version which this version doesn't know and may
+/// ignore. As `upgradable_required` can only be used within a [`MaybeReadable`] read, a struct with
+/// such a field needs this macro rather than [`impl_ser_tlv_based`].
+///
+/// For example,
+/// ```
+/// # use lightning::{impl_ser_tlv_based_upgradable, impl_writeable_tlv_based_enum_upgradable};
+/// enum Kind {
+/// 	A,
+/// 	B,
+/// }
+///
+/// impl_writeable_tlv_based_enum_upgradable!(Kind,
+/// 	(1, A) => {},
+/// 	(3, B) => {},
+/// );
+///
+/// struct Entry {
+/// 	id: u32,
+/// 	kind: Kind,
+/// }
+///
+/// impl_ser_tlv_based_upgradable!(Entry, {
+/// 	(1, id, required),
+/// 	(3, kind, upgradable_required),
+/// });
+/// ```
+///
+/// [`MaybeReadable`]: crate::util::ser::MaybeReadable
+/// [`Writeable`]: crate::util::ser::Writeable
+/// [`impl_ser_tlv_based`]: crate::impl_ser_tlv_based
+#[macro_export]
+macro_rules! impl_ser_tlv_based_upgradable {
+	($st: ident, {$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}) => {
+		$crate::_impl_writeable_tlv_based_struct!($st, {$(($type, $field, $fieldty)),*});
+
+		impl $crate::util::ser::MaybeReadable for $st {
+			fn read<R: $crate::io::Read>(reader: &mut R) -> Result<Option<Self>, $crate::ln::msgs::DecodeError> {
+				Ok(Some($crate::_decode_and_build!(reader, Self, {$(($type, $field, $fieldty)),*})))
+			}
+		}
+	}
+}
+
+/// Implements [`Writeable`] for a struct storing it as a set of TLVs.
+///
+/// [`Writeable`]: crate::util::ser::Writeable
+#[doc(hidden)]
+#[macro_export]
+macro_rules! _impl_writeable_tlv_based_struct {
 	($st: ident, {$(($type: expr, $field: ident, $fieldty: tt)),* $(,)*}) => {
 		impl $crate::util::ser::Writeable for $st {
 			fn write<W: $crate::util::ser::Writer>(&self, writer: &mut W) -> Result<(), $crate::io::Error> {
@@ -1176,12 +1244,6 @@ macro_rules! impl_ser_tlv_based {
 				$crate::_tlv_fields_serialized_length!({
 					$(($type, self.$field, $fieldty, self)),*
 				})
-			}
-		}
-
-		impl $crate::util::ser::Readable for $st {
-			fn read<R: $crate::io::Read>(reader: &mut R) -> Result<Self, $crate::ln::msgs::DecodeError> {
-				Ok($crate::_decode_and_build!(reader, Self, {$(($type, $field, $fieldty)),*}))
 			}
 		}
 	}
