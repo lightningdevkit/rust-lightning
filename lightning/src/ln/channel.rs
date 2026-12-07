@@ -692,6 +692,9 @@ macro_rules! define_state_flags {
 
 /// We declare all the states/flags here together to help determine which bits are still available
 /// to choose.
+///
+/// Note that the flags are written as part of the channel's serialization (including `QUIESCENT`
+/// while a splice awaits signatures), so the bit of an existing flag must not change.
 mod state_flags {
 	pub const OUR_INIT_SENT: u32 = 1 << 0;
 	pub const THEIR_INIT_SENT: u32 = 1 << 1;
@@ -707,9 +710,12 @@ mod state_flags {
 	pub const LOCAL_SHUTDOWN_SENT: u32 = 1 << 11;
 	pub const SHUTDOWN_COMPLETE: u32 = 1 << 12;
 	pub const WAITING_FOR_BATCH: u32 = 1 << 13;
-	pub const LOCAL_STFU_SENT: u32 = 1 << 14;
-	pub const REMOTE_STFU_SENT: u32 = 1 << 15;
-	pub const QUIESCENT: u32 = 1 << 16;
+	/// Set by LDK 0.2 when writing a channel with a splice queued waiting on quiescence. The
+	/// queued action is not read, so this flag is ignored when reading a channel and is never set.
+	pub const LEGACY_AWAITING_QUIESCENCE: u32 = 1 << 14;
+	pub const LOCAL_STFU_SENT: u32 = 1 << 15;
+	pub const REMOTE_STFU_SENT: u32 = 1 << 16;
+	pub const QUIESCENT: u32 = 1 << 17;
 }
 
 define_state_flags!(
@@ -3843,8 +3849,13 @@ pub(super) struct ChannelContext<SP: SignerProvider> {
 	/// To ensure we don't send a `closing_signed` too early, we track this state here, waiting
 	/// until we see a `commitment_signed` before doing so.
 	///
-	/// We don't bother to persist this - we anticipate this state won't last longer than a few
-	/// milliseconds, so any accidental force-closes here should be exceedingly rare.
+	/// This is also our only record that our latest holder commitment does not yet reflect an
+	/// update (including an HTLC we added) that our counterparty's `revoke_and_ack` committed,
+	/// which `is_waiting_on_peer_pending_channel_update` relies on to avoid becoming quiescent.
+	///
+	/// As our counterparty decides how long this state lasts, it must be persisted. Otherwise,
+	/// they could withhold their `commitment_signed` until we restart and have us negotiate a
+	/// splice while our holder commitment is still missing the update.
 	expecting_peer_commitment_signed: bool,
 
 	/// Either the height at which this channel was created or the height at which it was last
@@ -10110,8 +10121,10 @@ where
 		if self.is_awaiting_monitor_update() && self.context.monitor_pending_tx_signatures {
 			// Although the user may have already provided our `tx_signatures`, we must not send
 			// them if we're waiting for the monitor to durably persist the counterparty's signature
-			// for our initial commitment post-splice.
-			debug_assert!(holder_tx_signatures.is_some());
+			// for our initial commitment post-splice. Our `tx_signatures` may not be available yet
+			// here, either because we send them first and the peer sent its `tx_signatures` before
+			// receiving ours, or because an async signer has not yet returned the shared input
+			// signature.
 			log_debug!(
 				logger,
 				"Waiting for async monitor update to complete prior to releasing our tx_signatures"
@@ -10517,6 +10530,9 @@ where
 	pub fn update_fee<F: FeeEstimator, L: Logger>(&mut self, fee_estimator: &LowerBoundedFeeEstimator<F>, msg: &msgs::UpdateFee, logger: &L) -> Result<(), ChannelError> {
 		if self.funding.is_outbound() {
 			return Err(ChannelError::close("Non-funding remote tried to update channel fee".to_owned()));
+		}
+		if !matches!(self.context.channel_state, ChannelState::ChannelReady(_)) {
+			return Err(ChannelError::close("Got update_fee message when channel was not in an operational state".to_owned()));
 		}
 		if self.context.channel_state.is_peer_disconnected() {
 			return Err(ChannelError::close("Peer sent update_fee when we needed a channel_reestablish".to_owned()));
@@ -11671,6 +11687,25 @@ where
 			);
 		}
 
+		if self.is_awaiting_initial_mon_persist() {
+			// Handling a `shutdown` cooperatively may require generating a `ChannelMonitorUpdate`,
+			// e.g. to pick a shutdown scriptpubkey. However, if we restart before the initial
+			// `ChannelMonitor` persistence completes we discard the channel, which requires that
+			// we can tell the `ChannelMonitor` never made it to disk rather than having been
+			// lost. We can only do so for a channel which never generated a `ChannelMonitorUpdate`
+			// (see `is_awaiting_initial_mon_persist`), so force-close instead. The funds are
+			// unrecoverable without a `ChannelMonitor` either way: for a V1 outbound channel
+			// the funding transaction was never broadcast, and for an inbound channel we only
+			// forgo any `push_msat` we stood to receive.
+			return (
+				Err(ChannelError::close(
+					"Got shutdown request while the initial ChannelMonitor persistence is pending"
+						.to_owned(),
+				)),
+				None,
+			);
+		}
+
 		if !script::is_bolt2_compliant(&msg.scriptpubkey, their_features) {
 			return (
 				Err(ChannelError::Warn(format!(
@@ -12258,42 +12293,23 @@ where
 		self.context.blocked_monitor_updates.len()
 	}
 
-	/// Returns true if the channel is awaiting the persistence of the initial ChannelMonitor.
-	/// If the channel is outbound, this implies we have not yet broadcasted the funding
-	/// transaction. If the channel is inbound, this implies simply that the channel has not
-	/// advanced state.
-	#[rustfmt::skip]
+	/// Returns true if the channel is awaiting the persistence of the initial ChannelMonitor,
+	/// i.e. we're awaiting a monitor update but have never generated a [`ChannelMonitorUpdate`].
+	/// For a V1 outbound channel this implies we have not yet broadcasted the funding
+	/// transaction. For an inbound channel this implies simply that the channel has not
+	/// advanced state. For a dual-funded outbound channel the funding transaction may already
+	/// have been broadcast, though without a [`ChannelMonitor`] nothing in the channel is
+	/// claimable either way.
+	///
+	/// Every caller which generates a [`ChannelMonitorUpdate`] other than the initial monitor
+	/// persistence bumps `latest_monitor_update_id` first, so if we're awaiting a monitor update
+	/// and have never generated one, the initial persistence is the only persistence we can be
+	/// waiting on, whatever other state flags are set (e.g. a peer `shutdown` having been sent).
+	///
+	/// Note that a channel loaded on startup, which implies its [`ChannelMonitor`] was persisted,
+	/// keeps returning true until the `ChannelManager` has processed the resulting completion.
 	pub fn is_awaiting_initial_mon_persist(&self) -> bool {
-		if !self.is_awaiting_monitor_update() { return false; }
-		if matches!(
-			self.context.channel_state, ChannelState::AwaitingChannelReady(flags)
-			if flags.clone().clear(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY | FundedStateFlags::PEER_DISCONNECTED | FundedStateFlags::MONITOR_UPDATE_IN_PROGRESS | AwaitingChannelReadyFlags::WAITING_FOR_BATCH).is_empty()
-		) {
-			// If we're not a 0conf channel, we'll be waiting on a monitor update with only
-			// AwaitingChannelReady set, though our peer could have sent their channel_ready.
-			debug_assert!(self.context.minimum_depth.unwrap_or(1) > 0);
-			return true;
-		}
-		if self.holder_commitment_point.next_transaction_number() == INITIAL_COMMITMENT_NUMBER - 1 &&
-			self.context.counterparty_next_commitment_transaction_number == INITIAL_COMMITMENT_NUMBER - 1 {
-			// If we're a 0-conf channel, we'll move beyond AwaitingChannelReady immediately even while
-			// waiting for the initial monitor persistence. Thus, we check if our commitment
-			// transaction numbers have both been iterated only exactly once (for the
-			// funding_signed), and we're awaiting monitor update.
-			//
-			// If we got here, we shouldn't have yet broadcasted the funding transaction (as the
-			// only way to get an awaiting-monitor-update state during initial funding is if the
-			// initial monitor persistence is still pending).
-			//
-			// Because deciding we're awaiting initial broadcast spuriously could result in
-			// funds-loss (as we don't have a monitor, but have the funding transaction confirmed),
-			// we hard-assert here, even in production builds.
-			if self.funding.is_outbound() { assert!(self.funding.funding_transaction.is_some()); }
-			assert!(self.context.monitor_pending_channel_ready);
-			assert_eq!(self.context.latest_monitor_update_id, 0);
-			return true;
-		}
-		false
+		self.is_awaiting_monitor_update() && self.context.latest_monitor_update_id == 0
 	}
 
 	/// Gets the latest inbound SCID alias from our peer, or if none exists, the channel's real
@@ -17276,6 +17292,8 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 
 		let monitor_pending_tx_signatures =
 			self.context.monitor_pending_tx_signatures.then_some(());
+		let expecting_peer_commitment_signed =
+			self.context.expecting_peer_commitment_signed.then_some(());
 
 		write_tlv_fields!(writer, {
 			(0, self.context.announcement_sigs, option),
@@ -17337,6 +17355,7 @@ impl<SP: SignerProvider> Writeable for FundedChannel<SP> {
 			(75, inbound_committed_update_adds, optional_vec),
 			(77, holding_cell_accountable_flags, optional_vec), // Added in 0.3
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 		});
 
 		Ok(())
@@ -17367,8 +17386,12 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		}
 
 		let channel_id: ChannelId = Readable::read(reader)?;
-		let channel_state = ChannelState::from_u32(Readable::read(reader)?)
-			.map_err(|_| DecodeError::InvalidValue)?;
+		let channel_state: u32 = Readable::read(reader)?;
+		// LDK 0.2 set `AWAITING_QUIESCENCE` for a splice queued waiting on quiescence. The queued
+		// action is not read anymore, so don't consider the channel quiescent for it either.
+		let channel_state =
+			ChannelState::from_u32(channel_state & !state_flags::LEGACY_AWAITING_QUIESCENCE)
+				.map_err(|_| DecodeError::InvalidValue)?;
 		let channel_value_satoshis = Readable::read(reader)?;
 
 		let latest_monitor_update_id = Readable::read(reader)?;
@@ -17724,6 +17747,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 		let mut pending_outbound_accountable: Option<Vec<bool>> = None;
 
 		let mut monitor_pending_tx_signatures: Option<()> = None;
+		let mut expecting_peer_commitment_signed: Option<()> = None;
 
 		read_tlv_fields!(reader, {
 			(0, announcement_sigs, option),
@@ -17778,6 +17802,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 			(75, inbound_committed_update_adds_opt, optional_vec),
 			(77, holding_cell_accountable, optional_vec), // Added in 0.3
 			(79, pending_outbound_accountable, optional_vec), // Added in 0.3
+			(81, expecting_peer_commitment_signed, option), // Added in 0.3
 		});
 
 		let holder_signer = signer_provider.derive_channel_signer(channel_keys_id);
@@ -18182,7 +18207,7 @@ impl<'a, 'b, 'c, ES: EntropySource, SP: SignerProvider>
 				last_sent_closing_fee: None,
 				last_received_closing_sig: None,
 				pending_counterparty_closing_signed: None,
-				expecting_peer_commitment_signed: false,
+				expecting_peer_commitment_signed: expecting_peer_commitment_signed.is_some(),
 				closing_fee_limits: None,
 				target_closing_feerate_sats_per_kw,
 

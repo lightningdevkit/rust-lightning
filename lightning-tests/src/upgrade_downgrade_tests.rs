@@ -11,10 +11,12 @@
 //! LDK.
 
 use lightning_0_2::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW as FEERATE_FLOOR_0_2;
+use lightning_0_2::chain::ChannelMonitorUpdateStatus as ChannelMonitorUpdateStatus_0_2;
 use lightning_0_2::commitment_signed_dance as commitment_signed_dance_0_2;
 use lightning_0_2::events::bump_transaction::sync::WalletSourceSync as WalletSourceSync_0_2;
 use lightning_0_2::events::ClosureReason as ClosureReason_0_2;
 use lightning_0_2::events::Event as Event_0_2;
+use lightning_0_2::events::HTLCHandlingFailureType as HTLCHandlingFailureType_0_2;
 use lightning_0_2::expect_payment_claimed as expect_payment_claimed_0_2;
 use lightning_0_2::get_event_msg as get_event_msg_0_2;
 use lightning_0_2::get_local_commitment_txn as get_local_commitment_txn_0_2;
@@ -27,6 +29,7 @@ use lightning_0_2::ln::msgs::ChannelMessageHandler as _;
 use lightning_0_2::ln::msgs::MessageSendEvent as MessageSendEvent_0_2;
 use lightning_0_2::ln::msgs::OnionMessage as OnionMessage_0_2;
 use lightning_0_2::onion_message::packet::Packet as Packet_0_2;
+use lightning_0_2::reload_node as reload_node_0_2;
 use lightning_0_2::routing::router as router_0_2;
 use lightning_0_2::util::ser::MaybeReadable as MaybeReadable_0_2;
 use lightning_0_2::util::ser::Writeable as _;
@@ -116,6 +119,106 @@ fn simple_upgrade() {
 	reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
 
 	claim_payment(&nodes[0], &[&nodes[1]], preimage);
+}
+
+#[test]
+fn test_0_2_pending_htlc_fail_on_force_close_upgrade() {
+	// When a channel is force-closed while the `ChannelMonitorUpdate` for the counterparty's
+	// `revoke_and_ack` removing an HTLC they failed is in-flight, LDK 0.2.7 and 0.2.8 queue a
+	// `MonitorEvent` failing the HTLC in the `ChannelMonitor` which omits `htlc_value_satoshis`.
+	// Verify that we can read such a `ChannelMonitor` and fail the payment on upgrade.
+	let (node_a_ser, mon_a_ser, payment_hash_bytes);
+	{
+		// LDK 0.2's `reload_node` calls `_reload_node` without a path.
+		use lightning_0_2_utils::_reload_node;
+
+		let chanmon_cfgs = lightning_0_2_utils::create_chanmon_cfgs(2);
+		let node_cfgs = lightning_0_2_utils::create_node_cfgs(2, &chanmon_cfgs);
+		let (persister, chain_mon);
+		let node_chanmgrs = lightning_0_2_utils::create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let node_a;
+		let mut nodes = lightning_0_2_utils::create_network(2, &node_cfgs, &node_chanmgrs);
+		let node_a_id = nodes[0].node.get_our_node_id();
+		let node_b_id = nodes[1].node.get_our_node_id();
+		let chan_id = lightning_0_2_utils::create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+		let (_, payment_hash, ..) =
+			lightning_0_2_utils::route_payment(&nodes[0], &[&nodes[1]], 1_000_000);
+		payment_hash_bytes = payment_hash.0;
+
+		// LDK 0.2 refuses to mix synchronous and asynchronous persistence without a restart, so
+		// restart A before its `ChannelMonitorUpdate`s start completing asynchronously.
+		nodes[0].node.peer_disconnected(node_b_id);
+		nodes[1].node.peer_disconnected(node_a_id);
+		let node_ser = nodes[0].node.encode();
+		let mon_ser = get_monitor_0_2!(nodes[0], chan_id).encode();
+		let config = lightning_0_2_utils::test_default_channel_config();
+		let mons = &[&mon_ser[..]];
+		reload_node_0_2!(nodes[0], config, &node_ser, mons, persister, chain_mon, node_a);
+		let reconnect_args = lightning_0_2_utils::ReconnectArgs::new(&nodes[0], &nodes[1]);
+		lightning_0_2_utils::reconnect_nodes(reconnect_args);
+
+		nodes[1].node.fail_htlc_backwards(&payment_hash);
+		lightning_0_2_utils::expect_and_process_pending_htlcs_and_htlc_handling_failed(
+			&nodes[1],
+			&[HTLCHandlingFailureType_0_2::Receive { payment_hash }],
+		);
+		lightning_0_2_utils::check_added_monitors(&nodes[1], 1);
+
+		// Run the commitment dance removing the HTLC, but leave A's `ChannelMonitorUpdate` for
+		// B's final `revoke_and_ack` in-flight.
+		let updates = lightning_0_2_utils::get_htlc_update_msgs(&nodes[1], &node_a_id);
+		nodes[0].node.handle_update_fail_htlc(node_b_id, &updates.update_fail_htlcs[0]);
+		persister.set_update_ret(ChannelMonitorUpdateStatus_0_2::InProgress);
+		nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &updates.commitment_signed);
+		lightning_0_2_utils::check_added_monitors(&nodes[0], 1);
+		let (_, update_id) = nodes[0].chain_monitor.get_latest_mon_update_id(chan_id);
+		nodes[0].chain_monitor.chain_monitor.channel_monitor_updated(chan_id, update_id).unwrap();
+		let (as_raa, as_commitment_signed) =
+			lightning_0_2_utils::get_revoke_commit_msgs(&nodes[0], &node_b_id);
+		nodes[1].node.handle_revoke_and_ack(node_a_id, &as_raa);
+		lightning_0_2_utils::check_added_monitors(&nodes[1], 1);
+		nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &as_commitment_signed);
+		lightning_0_2_utils::check_added_monitors(&nodes[1], 1);
+		let bs_raa =
+			get_event_msg_0_2!(nodes[1], MessageSendEvent_0_2::SendRevokeAndACK, node_a_id);
+
+		persister.set_update_ret(ChannelMonitorUpdateStatus_0_2::InProgress);
+		nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_raa);
+		lightning_0_2_utils::check_added_monitors(&nodes[0], 1);
+		assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+		persister.set_update_ret(ChannelMonitorUpdateStatus_0_2::InProgress);
+		*nodes[0].chain_monitor.expect_monitor_round_trip_fail.lock().unwrap() = Some(chan_id);
+		let message = "Channel force-closed".to_owned();
+		nodes[0]
+			.node
+			.force_close_broadcasting_latest_txn(&chan_id, &node_b_id, message.clone())
+			.unwrap();
+		lightning_0_2_utils::check_added_monitors(&nodes[0], 1);
+		lightning_0_2_utils::check_closed_broadcast(&nodes[0], 1, true);
+		let reason =
+			ClosureReason_0_2::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+		lightning_0_2_utils::check_closed_event(&nodes[0], 1, reason, false, &[node_b_id], 100_000);
+
+		node_a_ser = nodes[0].node.encode();
+		mon_a_ser = get_monitor_0_2!(nodes[0], chan_id).encode();
+	}
+
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister, chain_mon);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_a;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let config = test_default_channel_config();
+	reload_node!(nodes[0], config, &node_a_ser, &[&mon_a_ser[..]], persister, chain_mon, node_a);
+
+	let payment_hash = PaymentHash(payment_hash_bytes);
+	let conditions = PaymentFailedConditions::new();
+	expect_payment_failed_conditions(&nodes[0], payment_hash, false, conditions);
+	check_added_monitors(&nodes[0], 1);
 }
 
 #[test]
@@ -1019,6 +1122,110 @@ fn upgrade_mid_splice_negotiation_from_0_2() {
 }
 
 #[test]
+fn upgrade_splice_awaiting_signatures_from_0_2() {
+	// Once a splice's interactive transaction construction completes, the splice persists while
+	// it awaits signatures and the channel remains quiescent across restarts. Ensure a
+	// ChannelManager written by 0.2 in that state is read by current with the splice still
+	// awaiting signatures.
+	let (node_0_ser, node_1_ser, mon_0_ser, mon_1_ser, chan_id_bytes);
+	{
+		let chanmon_cfgs = lightning_0_2_utils::create_chanmon_cfgs(2);
+		let node_cfgs = lightning_0_2_utils::create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = lightning_0_2_utils::create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = lightning_0_2_utils::create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let node_id_0 = nodes[0].node.get_our_node_id();
+		let node_id_1 = nodes[1].node.get_our_node_id();
+
+		let channel_id = lightning_0_2_utils::create_announced_chan_between_nodes_with_value(
+			&nodes, 0, 1, 100_000, 0,
+		)
+		.2;
+		chan_id_bytes = channel_id.0;
+
+		let contribution = lightning_0_2::ln::funding::SpliceContribution::SpliceOut {
+			outputs: vec![bitcoin::TxOut {
+				value: bitcoin::Amount::from_sat(1_000),
+				script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+			}],
+		};
+		// 0.2 drives the splice through the interactive transaction construction. Neither side's
+		// `commitment_signed` for the splice transaction is delivered, leaving both awaiting
+		// signatures with the channel quiescent.
+		let _ = lightning_0_2::ln::splicing_tests::negotiate_splice_tx(
+			&nodes[0],
+			&nodes[1],
+			channel_id,
+			contribution,
+		);
+		let msg_events = nodes[1].node.get_and_clear_pending_msg_events();
+		assert_eq!(msg_events.len(), 1, "{msg_events:?}");
+		assert!(matches!(msg_events[0], MessageSendEvent_0_2::UpdateHTLCs { .. }));
+
+		nodes[0].node.peer_disconnected(node_id_1);
+		nodes[1].node.peer_disconnected(node_id_0);
+
+		node_0_ser = nodes[0].node.encode();
+		node_1_ser = nodes[1].node.encode();
+		mon_0_ser = get_monitor_0_2!(nodes[0], channel_id).encode();
+		mon_1_ser = get_monitor_0_2!(nodes[1], channel_id).encode();
+	}
+
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	chanmon_cfgs[0].keys_manager.disable_all_state_policy_checks = true;
+	chanmon_cfgs[1].keys_manager.disable_all_state_policy_checks = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister_a, persister_b, chain_mon_a, chain_mon_b);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_a, node_b);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let config = test_default_channel_config();
+	reload_node!(
+		nodes[0],
+		config.clone(),
+		&node_0_ser,
+		&[&mon_0_ser[..]],
+		persister_a,
+		chain_mon_a,
+		node_a
+	);
+	reload_node!(
+		nodes[1],
+		config,
+		&node_1_ser,
+		&[&mon_1_ser[..]],
+		persister_b,
+		chain_mon_b,
+		node_b
+	);
+
+	// Current reads the 0.2 splice on both nodes: one candidate still awaiting signatures.
+	let channel_id = ChannelId(chan_id_bytes);
+	for (node, expect_initiator) in nodes.iter().zip([true, false]) {
+		let channels = node.node.list_channels();
+		let details = channels.iter().find(|c| c.channel_id == channel_id).unwrap();
+		let splice = details.splice_details.as_ref().expect("pending splice");
+		assert_eq!(splice.candidates.len(), 1);
+		match &splice.candidates[0].status {
+			SpliceCandidateStatus::AwaitingSignatures { is_initiator, .. } => {
+				assert_eq!(*is_initiator, expect_initiator);
+			},
+			status => panic!("Expected AwaitingSignatures, got {status:?}"),
+		}
+	}
+
+	// The initiator contributed to the splice, so it is asked to sign the splice transaction
+	// again. The acceptor contributed nothing and cannot sign until the initiator does.
+	match get_event!(nodes[0], Event::FundingTransactionReadyForSigning) {
+		Event::FundingTransactionReadyForSigning { channel_id: chan_id, .. } => {
+			assert_eq!(chan_id, channel_id);
+		},
+		_ => panic!(),
+	}
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+}
+
+#[test]
 fn downgrade_mid_splice_negotiation_to_0_2() {
 	// An incomplete splice negotiation does not persist, so a ChannelManager written
 	// mid-negotiation embeds synthesized `SpliceNegotiationFailed` and `DiscardFunding` events.
@@ -1180,8 +1387,9 @@ fn downgrade_queued_splice_contribution_fails_on_0_2() {
 fn upgrade_queued_splice_contribution_from_0_2() {
 	// A splice queued by LDK 0.2 while waiting on quiescence was persisted in a legacy form
 	// (SpliceInstructions) that current versions do not read: the channel loads and the queued
-	// intent is dropped.
-	let (node_0_ser, mon_0_ser, chan_id_bytes);
+	// intent is dropped. 0.2 also set its `AWAITING_QUIESCENCE` state flag for the queued splice,
+	// which must not leave the channel stuck believing it is quiescent.
+	let (node_0_ser, node_1_ser, mon_0_ser, mon_1_ser, chan_id_bytes);
 	{
 		let chanmon_cfgs = lightning_0_2_utils::create_chanmon_cfgs(2);
 		let node_cfgs = lightning_0_2_utils::create_node_cfgs(2, &chanmon_cfgs);
@@ -1209,17 +1417,38 @@ fn upgrade_queued_splice_contribution_from_0_2() {
 		assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
 		node_0_ser = nodes[0].node.encode();
+		node_1_ser = nodes[1].node.encode();
 		mon_0_ser = get_monitor_0_2!(nodes[0], channel_id).encode();
+		mon_1_ser = get_monitor_0_2!(nodes[1], channel_id).encode();
 	}
 
 	let mut chanmon_cfgs = create_chanmon_cfgs(2);
 	chanmon_cfgs[0].keys_manager.disable_all_state_policy_checks = true;
+	chanmon_cfgs[1].keys_manager.disable_all_state_policy_checks = true;
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
-	let (persister, chain_mon, new_node);
+	let (persister_a, persister_b, chain_mon_a, chain_mon_b);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let (node_a, node_b);
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 	let config = test_default_channel_config();
-	reload_node!(nodes[0], config, &node_0_ser, &[&mon_0_ser[..]], persister, chain_mon, new_node);
+	reload_node!(
+		nodes[0],
+		config.clone(),
+		&node_0_ser,
+		&[&mon_0_ser[..]],
+		persister_a,
+		chain_mon_a,
+		node_a
+	);
+	reload_node!(
+		nodes[1],
+		config,
+		&node_1_ser,
+		&[&mon_1_ser[..]],
+		persister_b,
+		chain_mon_b,
+		node_b
+	);
 
 	// The 0.2 queued splice is dropped without generating any events; no splice is pending.
 	let channel_id = ChannelId(chan_id_bytes);
@@ -1227,6 +1456,13 @@ fn upgrade_queued_splice_contribution_from_0_2() {
 	let details = channels.iter().find(|c| c.channel_id == channel_id).unwrap();
 	assert!(details.splice_details.is_none());
 	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	// With the queued splice gone, the channel is not waiting on quiescence and remains usable.
+	let mut reconnect_args = ReconnectArgs::new(&nodes[0], &nodes[1]);
+	reconnect_args.send_channel_ready = (true, true);
+	reconnect_args.send_announcement_sigs = (true, true);
+	reconnect_nodes(reconnect_args);
+	send_payment(&nodes[0], &[&nodes[1]], 100_000);
 }
 
 #[test]

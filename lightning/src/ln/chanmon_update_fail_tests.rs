@@ -3798,6 +3798,262 @@ fn test_inbound_reload_without_init_mon() {
 	do_test_inbound_reload_without_init_mon(false, false);
 }
 
+/// Opens a channel from `nodes[0]` to `nodes[1]`, leaving `nodes[0]` (if `outbound`) or `nodes[1]`
+/// waiting on the persistence of its initial `ChannelMonitor`.
+fn open_channel_with_pending_init_mon(
+	nodes: &Vec<Node>, chanmon_cfgs: &Vec<TestChanMonCfg>, outbound: bool,
+) -> ChannelId {
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	nodes[0].node.create_channel(node_b_id, 100000, 10001, 43, None, None).unwrap();
+	let open_channel = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	handle_and_accept_open_channel(&nodes[1], node_a_id, &open_channel);
+	let accept_channel = get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id);
+	nodes[0].node.handle_accept_channel(node_b_id, &accept_channel);
+
+	let (temporary_channel_id, funding_tx, ..) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100000, 43);
+	nodes[0]
+		.node
+		.funding_transaction_generated(temporary_channel_id, node_b_id, funding_tx.clone())
+		.unwrap();
+	check_added_monitors(&nodes[0], 0);
+
+	let funding_created_msg =
+		get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id);
+	if !outbound {
+		chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	}
+	nodes[1].node.handle_funding_created(node_a_id, &funding_created_msg);
+	check_added_monitors(&nodes[1], 1);
+	if outbound {
+		expect_channel_pending_event(&nodes[1], &node_a_id);
+	}
+
+	// nodes[1] happily sends its funding_signed even if its awaiting the persistence of the
+	// initial ChannelMonitor, while nodes[0] will not broadcast the funding transaction until its
+	// initial ChannelMonitor is persisted.
+	let funding_signed_msg =
+		get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_a_id);
+	if outbound {
+		chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	}
+	nodes[0].node.handle_funding_signed(node_b_id, &funding_signed_msg);
+	check_added_monitors(&nodes[0], 1);
+	let funding_txn = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().split_off(0);
+	if outbound {
+		assert!(funding_txn.is_empty());
+	} else {
+		assert_eq!(funding_txn.len(), 1);
+		expect_channel_pending_event(&nodes[0], &node_b_id);
+	}
+
+	let pending_node = if outbound { &nodes[0] } else { &nodes[1] };
+	assert!(pending_node.node.get_and_clear_pending_msg_events().is_empty());
+	assert!(pending_node.node.get_and_clear_pending_events().is_empty());
+
+	funding_signed_msg.channel_id
+}
+
+fn do_test_shutdown_without_init_mon(outbound: bool, persisted_update_id: Option<u64>) {
+	// Test that if our counterparty sends a `shutdown` while the persistence of the initial
+	// ChannelMonitor is stored async, we force-close the channel rather than generating a
+	// `ChannelMonitorUpdate` (e.g. to pick a shutdown scriptpubkey), which would prevent us
+	// from dropping the channel if we restart with the latest `ChannelManager` but the
+	// `ChannelMonitor` persistence never completed. As with any other close during the initial
+	// persistence, the closing update is handed to the `ChainMonitor` but not tracked as
+	// in-flight.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+
+	let persister;
+	let new_chain_monitor;
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_reload;
+
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	// `node` is the node which is waiting on its initial ChannelMonitor persistence.
+	let (node, peer) = if outbound { (0, 1) } else { (1, 0) };
+	let node_id = nodes[node].node.get_our_node_id();
+	let peer_id = nodes[peer].node.get_our_node_id();
+
+	let chan_id = open_channel_with_pending_init_mon(&nodes, &chanmon_cfgs, outbound);
+	let initial_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+
+	// The closing ChannelMonitorUpdate is still handed to the ChainMonitor, closing the
+	// ChannelMonitor it holds.
+	chanmon_cfgs[node].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	nodes[peer].node.close_channel(&chan_id, &node_id).unwrap();
+	let shutdown = get_event_msg!(nodes[peer], MessageSendEvent::SendShutdown, node_id);
+	nodes[node].node.handle_shutdown(peer_id, &shutdown);
+	check_added_monitors(&nodes[node], 1);
+	assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	// As the funder we never broadcasted the funding transaction, and thus discard it.
+	let events_count = if outbound { 2 } else { 1 };
+	check_closed_event_internal(
+		&nodes[node],
+		events_count,
+		ClosureReason::ProcessingError {
+			err: "Got shutdown request while the initial ChannelMonitor persistence is pending"
+				.to_owned(),
+		},
+		outbound,
+		&[peer_id],
+		100000,
+	);
+	nodes[node].node.get_and_clear_pending_msg_events();
+
+	if persisted_update_id == Some(1) {
+		// If the persistence of both the initial ChannelMonitor and the closing update complete
+		// there is nothing left to do.
+		let chain_monitor = &nodes[node].chain_monitor.chain_monitor;
+		chain_monitor.channel_monitor_updated(chan_id, 0).unwrap();
+		chain_monitor.channel_monitor_updated(chan_id, 1).unwrap();
+		assert!(nodes[node].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	}
+	let closed_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+
+	let node_ser = nodes[node].node.encode();
+	let mons: &[&[u8]] = match persisted_update_id {
+		None => {
+			// The test framework checks that watched_txn/outputs match the monitor set, which
+			// they will not, so we have to clear them here.
+			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
+			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
+			&[]
+		},
+		Some(0) => &[&initial_mon_ser],
+		Some(1) => &[&closed_mon_ser],
+		_ => panic!(),
+	};
+	reload_node!(nodes[node], &node_ser, mons, persister, new_chain_monitor, node_reload);
+	nodes[node].node.test_process_background_events();
+	if persisted_update_id == Some(0) {
+		check_added_monitors(&nodes[node], 1);
+		nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	} else {
+		check_added_monitors(&nodes[node], 0);
+	}
+	if persisted_update_id.is_some() {
+		assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	}
+	assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[node].node.list_channels().is_empty());
+}
+
+#[test]
+fn test_shutdown_without_init_mon() {
+	for outbound in [true, false] {
+		do_test_shutdown_without_init_mon(outbound, None);
+		do_test_shutdown_without_init_mon(outbound, Some(0));
+		do_test_shutdown_without_init_mon(outbound, Some(1));
+	}
+}
+
+fn do_test_close_without_init_mon(
+	outbound: bool, peer_closes: bool, persisted_update_id: Option<u64>,
+) {
+	// Test that if a channel is closed while the persistence of the initial ChannelMonitor is
+	// stored async, we do not treat the closing ChannelMonitorUpdate as in-flight, as there will
+	// be no ChannelMonitor to replay it against if we restart with the latest ChannelManager but
+	// the ChannelMonitor persistence never completed (`persisted_update_id` of `None`). If only
+	// the initial ChannelMonitor made it to disk, it should instead be closed on startup.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+
+	let persister;
+	let new_chain_monitor;
+
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_reload;
+
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	// `node` is the node which is waiting on its initial ChannelMonitor persistence.
+	let (node, peer) = if outbound { (0, 1) } else { (1, 0) };
+	let peer_id = nodes[peer].node.get_our_node_id();
+
+	let chan_id = open_channel_with_pending_init_mon(&nodes, &chanmon_cfgs, outbound);
+	let initial_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+
+	// The closing ChannelMonitorUpdate is still handed to the ChainMonitor, closing the
+	// ChannelMonitor it holds.
+	chanmon_cfgs[node].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	let reason = if peer_closes {
+		let err_msg = msgs::ErrorMessage { channel_id: chan_id, data: "Hi".to_owned() };
+		nodes[node].node.handle_error(peer_id, &err_msg);
+		ClosureReason::CounterpartyForceClosed { peer_msg: UntrustedString("Hi".to_owned()) }
+	} else {
+		let message = "Channel force-closed".to_owned();
+		nodes[node]
+			.node
+			.force_close_broadcasting_latest_txn(&chan_id, &peer_id, message.clone())
+			.unwrap();
+		ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message }
+	};
+	check_added_monitors(&nodes[node], 1);
+	assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	// As the funder we never broadcasted the funding transaction, and thus discard it.
+	let events_count = if outbound { 2 } else { 1 };
+	check_closed_event_internal(&nodes[node], events_count, reason, outbound, &[peer_id], 100000);
+	nodes[node].node.get_and_clear_pending_msg_events();
+
+	if persisted_update_id == Some(1) {
+		// If the persistence of both the initial ChannelMonitor and the closing update complete
+		// there is nothing left to do.
+		let chain_monitor = &nodes[node].chain_monitor.chain_monitor;
+		chain_monitor.channel_monitor_updated(chan_id, 0).unwrap();
+		chain_monitor.channel_monitor_updated(chan_id, 1).unwrap();
+		assert!(nodes[node].node.get_and_clear_pending_msg_events().is_empty());
+		assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	}
+	let closed_mon_ser = get_monitor!(nodes[node], chan_id).encode();
+	nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+
+	let node_ser = nodes[node].node.encode();
+	let mons: &[&[u8]] = match persisted_update_id {
+		None => {
+			// The test framework checks that watched_txn/outputs match the monitor set, which
+			// they will not, so we have to clear them here.
+			nodes[node].chain_source.watched_txn.lock().unwrap().clear();
+			nodes[node].chain_source.watched_outputs.lock().unwrap().clear();
+			&[]
+		},
+		Some(0) => &[&initial_mon_ser],
+		Some(1) => &[&closed_mon_ser],
+		_ => panic!(),
+	};
+	reload_node!(nodes[node], &node_ser, mons, persister, new_chain_monitor, node_reload);
+	nodes[node].node.test_process_background_events();
+	if persisted_update_id == Some(0) {
+		check_added_monitors(&nodes[node], 1);
+		nodes[node].tx_broadcaster.txn_broadcasted.lock().unwrap().clear();
+	} else {
+		check_added_monitors(&nodes[node], 0);
+	}
+	if persisted_update_id.is_some() {
+		assert_eq!(get_monitor!(nodes[node], chan_id).get_latest_update_id(), 1);
+	}
+	assert!(nodes[node].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[node].node.list_channels().is_empty());
+}
+
+#[test]
+fn test_close_without_init_mon() {
+	for outbound in [true, false] {
+		for peer_closes in [true, false] {
+			do_test_close_without_init_mon(outbound, peer_closes, None);
+			do_test_close_without_init_mon(outbound, peer_closes, Some(0));
+			do_test_close_without_init_mon(outbound, peer_closes, Some(1));
+		}
+	}
+}
+
 #[derive(PartialEq, Eq)]
 enum BlockedUpdateComplMode {
 	Async,

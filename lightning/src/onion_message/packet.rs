@@ -302,6 +302,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 		let read_adapter_args =
 			(rho, receive_tlvs_key.0, expanded_key.phantom_node_blinded_path_key);
 		let mut message_type: Option<u64> = None;
+		let mut has_unknown_control_tlv = false;
 		let mut forwarded_message: Option<()> = None;
 		let mut message = None;
 
@@ -310,7 +311,13 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 			(4, read_adapter, (option: LengthReadableArgs, read_adapter_args)),
 			(5, forwarded_message, option),
 		}, |msg_type, msg_reader| {
-			if msg_type < 64 { return Ok(false) }
+			if msg_type < 64 {
+				// Whether unknown fields are allowed depends on whether the layer is final,
+				// which is only known once the control TLVs are decrypted, so record it here
+				// and let the non-final branches reject.
+				has_unknown_control_tlv = true;
+				return Ok(false)
+			}
 			// Don't allow reading more than one data TLV from an onion message.
 			if message_type.is_some() { return Err(DecodeError::InvalidValue) }
 
@@ -349,6 +356,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 					|| message_type.is_some()
 					|| reply_path.is_some()
 					|| forwarded_message.is_some()
+					|| has_unknown_control_tlv
 				{
 					return Err(DecodeError::InvalidValue);
 				}
@@ -358,6 +366,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 				if message_type.is_some()
 					|| reply_path.is_some()
 					|| forwarded_message.is_some()
+					|| has_unknown_control_tlv
 				{
 					return Err(DecodeError::InvalidValue);
 				}

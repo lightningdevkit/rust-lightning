@@ -254,14 +254,57 @@ pub struct HTLCUpdate {
 	pub(crate) payment_hash: PaymentHash,
 	pub(crate) payment_preimage: Option<PaymentPreimage>,
 	pub(crate) source: HTLCSource,
+	/// The value of the HTLC in satoshis.
+	///
+	/// For forwarded HTLCs failed after the counterparty failed them before the channel was
+	/// force-closed (or when reading an update serialized without this field by LDK 0.2.7 or
+	/// 0.2.8), this is derived from [`Self::source`] and therefore reflects the inbound HTLC
+	/// amount (or `0` if unavailable) rather than the outbound amount.
 	pub(crate) htlc_value_satoshis: u64,
 }
-impl_writeable_tlv_based!(HTLCUpdate, {
-	(0, payment_hash, required),
-	(1, htlc_value_satoshis, required),
-	(2, source, required),
-	(4, payment_preimage, option),
-});
+
+impl Writeable for HTLCUpdate {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		write_tlv_fields!(writer, {
+			(0, self.payment_hash, required),
+			(1, self.htlc_value_satoshis, required),
+			(2, self.source, required),
+			(4, self.payment_preimage, option),
+		});
+		Ok(())
+	}
+}
+
+impl Readable for HTLCUpdate {
+	fn read<R: io::Read>(reader: &mut R) -> Result<Self, DecodeError> {
+		let mut payment_hash = RequiredWrapper(None);
+		let mut htlc_value_satoshis = None;
+		let mut source = RequiredWrapper(None);
+		let mut payment_preimage = None;
+		read_tlv_fields!(reader, {
+			(0, payment_hash, required),
+			(1, htlc_value_satoshis, option),
+			(2, source, required),
+			(4, payment_preimage, option),
+		});
+		let source = source.0.unwrap();
+		// LDK 0.2.7 and 0.2.8 omit `htlc_value_satoshis` when failing an HTLC which the
+		// counterparty failed before the channel was force-closed.
+		let htlc_value_satoshis = htlc_value_satoshis.unwrap_or_else(|| {
+			let htlc_value_msat = match &source {
+				HTLCSource::OutboundRoute { first_hop_htlc_msat, .. } => Some(*first_hop_htlc_msat),
+				_ => source.inbound_htlc_amount_msat(),
+			};
+			htlc_value_msat.unwrap_or(0) / 1000
+		});
+		Ok(Self {
+			payment_hash: payment_hash.0.unwrap(),
+			payment_preimage,
+			source,
+			htlc_value_satoshis,
+		})
+	}
+}
 
 /// If an output goes from claimable only by us to claimable by us or our counterparty within this
 /// many blocks, we consider it pinnable for the purposes of aggregating claims in a single
@@ -2162,8 +2205,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	}
 
 	/// Loads the funding txo and outputs to watch into the given `chain::Filter` by repeatedly
-	/// calling `chain::Filter::register_output` and `chain::Filter::register_tx` until all outputs
-	/// have been registered.
+	/// calling `chain::Filter::register_output` and `chain::Filter::register_tx` until all
+	/// registrable outputs have been registered. Watched outputs whose index cannot be
+	/// represented in an [`OutPoint`] are skipped.
 	#[rustfmt::skip]
 	pub fn load_outputs_to_watch<F: chain::Filter, L: Logger>(&self, filter: &F, logger: &L) {
 		let lock = self.inner.lock().unwrap();
@@ -2176,8 +2220,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		}
 		for (txid, outputs) in lock.get_outputs_to_watch().iter() {
 			for (index, script_pubkey) in outputs.iter() {
-				assert!(*index <= u16::MAX as u32);
-				let outpoint = OutPoint { txid: *txid, index: *index as u16 };
+				// We watch every output of a commitment-lookalike spend of a funding outpoint, and
+				// for an inbound V1 channel the peer names the funding outpoint without us ever
+				// seeing the funding transaction, so such a spend can have arbitrarily many
+				// outputs, including indices larger than an `OutPoint` can represent. No output
+				// we'd ever need to claim can sit at such an index, so skip them rather than fail
+				// to load the monitor.
+				let Ok(index) = u16::try_from(*index) else {
+					log_error!(logger, "Skipping watched output {}:{} as its index does not fit in an outpoint", txid, index);
+					continue;
+				};
+				let outpoint = OutPoint { txid: *txid, index };
 				log_trace!(logger, "Registering outpoint {} with the filter to monitor spend", outpoint);
 				filter.register_output(WatchedOutput {
 					block_hash: None,
@@ -7816,5 +7869,45 @@ mod tests {
 		log_info!(context_logger, "This is an error");
 		logger.assert_log_context_contains("lightning::chain::channelmonitor::tests", Some(dummy_key), Some(chan_id), 6);
 	}
+
+	#[test]
+	fn test_load_outputs_to_watch_skips_unrepresentable_indices() {
+		// Monitors written by versions which treated any commitment-lookalike spend of the funding
+		// outpoint as a counterparty commitment transaction could contain watched output indices
+		// which don't fit in an `OutPoint`. Loading such a monitor must skip those entries rather
+		// than refuse to start.
+		let funding_outpoint = OutPoint { txid: Txid::all_zeros(), index: u16::MAX };
+		let channel_id = ChannelId::v1_from_funding_outpoint(funding_outpoint);
+		let monitor = super::dummy_monitor(channel_id, |keys| keys);
+
+		let bogus_txid = Txid::from_byte_array([42; 32]);
+		{
+			let mut inner = monitor.inner.lock().unwrap();
+			inner.outputs_to_watch.insert(
+				bogus_txid,
+				vec![(0, ScriptBuf::new()), (u16::MAX as u32 + 1, ScriptBuf::new())],
+			);
+		}
+
+		struct RecordingFilter(crate::sync::Mutex<Vec<OutPoint>>);
+		impl crate::chain::Filter for RecordingFilter {
+			fn register_tx(&self, _: &Txid, _: &bitcoin::script::Script) {}
+			fn register_output(&self, output: crate::chain::WatchedOutput) {
+				self.0.lock().unwrap().push(output.outpoint);
+			}
+		}
+		let filter = RecordingFilter(crate::sync::Mutex::new(Vec::new()));
+		let logger = TestLogger::new();
+		monitor.load_outputs_to_watch(&filter, &logger);
+
+		let registered = filter.0.lock().unwrap();
+		let mut registered_for_bogus_tx = registered
+			.iter()
+			.filter(|outpoint| outpoint.txid == bogus_txid)
+			.map(|outpoint| outpoint.index);
+		assert_eq!(registered_for_bogus_tx.next(), Some(0));
+		assert_eq!(registered_for_bogus_tx.next(), None);
+	}
+
 	// Further testing is done in the ChannelManager integration tests.
 }
