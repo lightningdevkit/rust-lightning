@@ -966,6 +966,15 @@ impl Peer {
 		self.total_outbound_buffered() > OUTBOUND_BUFFER_SIZE_LIMIT_DROP_GOSSIP
 	}
 
+	/// Returns whether this peer has stashed read bytes which the next `process_events` pass
+	/// will pick up and process, i.e. its stash is not being held back by a full outbound
+	/// buffer or a gossip message parked awaiting a routing handler drain.
+	fn has_processable_stashed_reads(&self) -> bool {
+		self.stashed_read_data.is_some()
+			&& self.stashed_gossip_msg.is_none()
+			&& self.total_outbound_buffered() < OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS
+	}
+
 	fn set_their_node_id(&mut self, node_id: PublicKey) {
 		self.their_node_id = Some((node_id, NodeId::from_pubkey(&node_id)));
 	}
@@ -1813,7 +1822,10 @@ impl<
 	/// Process messages which were previously stashed for this peer, either because its outbound
 	/// buffer grew too large or because the routing message handler's processing queue was high
 	/// when a gossip message was read.
-	fn process_stashed_read_bytes(&self, peer_descriptor: &mut Descriptor) {
+	///
+	/// Returns whether the peer still has stashed read bytes which the next `process_events`
+	/// pass will pick up and process.
+	fn process_stashed_read_bytes(&self, peer_descriptor: &mut Descriptor) -> bool {
 		let stash = match self.peers.read().unwrap().get(peer_descriptor) {
 			Some(peer_mutex) => {
 				let mut peer = peer_mutex.lock().unwrap();
@@ -1821,9 +1833,9 @@ impl<
 				peer.stashed_read_processing = stash.is_some();
 				stash
 			},
-			None => return,
+			None => return false,
 		};
-		let Some(stash) = stash else { return };
+		let Some(stash) = stash else { return false };
 		let res = match self.do_read_event(peer_descriptor, &stash) {
 			Ok(res) => Ok(res),
 			Err(e) => {
@@ -1844,6 +1856,9 @@ impl<
 			if res.is_ok() {
 				self.do_attempt_write_data(peer_descriptor, &mut *peer, false);
 			}
+			peer.has_processable_stashed_reads()
+		} else {
+			false
 		}
 	}
 
@@ -3647,10 +3662,7 @@ impl<
 							continue;
 						}
 					}
-					if peer.total_outbound_buffered() < OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS
-						&& peer.stashed_read_data.is_some()
-						&& peer.stashed_gossip_msg.is_none()
-					{
+					if peer.has_processable_stashed_reads() {
 						stashed_reads.push((*descriptor).clone());
 					}
 				}
@@ -3683,8 +3695,14 @@ impl<
 				}
 			}
 
+			// If a peer still has stashed read bytes which we can process, we hit the
+			// per-peer message budget while replaying its stash. Rather than sitting on
+			// those bytes until the next `process_events` call, go around again, which
+			// resets the budget and fetches any messages the handlers queued in response
+			// to the ones we just handled.
+			let mut peer_with_stashed_reads = false;
 			for mut descriptor in stashed_reads {
-				self.process_stashed_read_bytes(&mut descriptor);
+				peer_with_stashed_reads |= self.process_stashed_read_bytes(&mut descriptor);
 			}
 
 			while !self.message_handler.route_handler.processing_queue_high() {
@@ -3692,12 +3710,14 @@ impl<
 					Some(descriptor) => descriptor,
 					None => break,
 				};
-				self.process_stashed_read_bytes(&mut descriptor);
+				peer_with_stashed_reads |= self.process_stashed_read_bytes(&mut descriptor);
 			}
 
-			if self.event_processing_state.fetch_sub(1, Ordering::AcqRel) != 1 {
-				// If another thread incremented the state while we were running we should go
-				// around again, but only once.
+			if peer_with_stashed_reads
+				|| self.event_processing_state.fetch_sub(1, Ordering::AcqRel) != 1
+			{
+				// Go around again if another thread incremented the state while we were
+				// running, or if a peer is only limited by the per-peer message budget.
 				self.event_processing_state.store(1, Ordering::Release);
 				continue;
 			}
@@ -5371,6 +5391,28 @@ mod tests {
 		assert_eq!(
 			cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
 			msgs_per_pass * 2 + msgs_stashed
+		);
+
+		// Now deliver enough messages that replaying the stash takes more than one pass'
+		// budget. A single `process_events` call should go around again until the stash is
+		// fully drained, fetching the handlers' queued messages each pass, rather than
+		// leaving the excess stashed until the next call.
+		peers[0].process_events(); // reset the message budget ahead of the delivery below
+		deliver_announcements!(
+			(msgs_per_pass * 2 + msgs_stashed) as u64,
+			msgs_per_pass * 2 + msgs_stashed
+		);
+		peers[0].process_events();
+		{
+			let peer_a_lock = peers[0].peers.read().unwrap();
+			let peer = peer_a_lock.get(&fd_a).unwrap().lock().unwrap();
+			assert!(peer.stashed_read_data.is_none());
+			assert_eq!(peer.msgs_handled_since_process_events, msgs_stashed);
+			assert!(!peer.sent_pause_read);
+		}
+		assert_eq!(
+			cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Relaxed),
+			(msgs_per_pass * 2 + msgs_stashed) * 2
 		);
 		drain_queues!();
 	}
