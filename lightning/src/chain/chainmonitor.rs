@@ -795,12 +795,28 @@ where
 		counterparty_node_id: PublicKey,
 	) {
 		let event = MonitorEvent::Completed { funding_txo, channel_id, monitor_update_id };
+		let event_id = monitor_event_id(&event);
 		self.pending_monitor_events.lock().unwrap().push((
 			funding_txo,
 			channel_id,
-			vec![(monitor_event_id(&event), event)],
+			vec![(event_id, event)],
 			counterparty_node_id,
 		));
+	}
+
+	/// Returns whether a [`MonitorEvent::Completed`] for the given channel is still queued for
+	/// delivery to the [`ChannelManager`] in [`Self::pending_monitor_events`].
+	///
+	/// [`ChannelManager`]: crate::ln::channelmanager::ChannelManager
+	fn has_pending_completed_event(&self, channel_id: &ChannelId) -> bool {
+		self.pending_monitor_events.lock().unwrap().iter().any(
+			|(_, event_channel_id, events, _)| {
+				event_channel_id == channel_id
+					&& events
+						.iter()
+						.any(|(_, event)| matches!(event, MonitorEvent::Completed { .. }))
+			},
+		)
 	}
 
 	/// Indicates the persistence of a [`ChannelMonitor`] has completed after
@@ -1008,6 +1024,21 @@ where
 		if have_monitors_to_prune {
 			let mut monitors = self.monitors.write().unwrap();
 			monitors.retain(|_channel_id, monitor_holder| {
+				// The `ChannelManager` tracks a `ChannelMonitorUpdate` as in-flight until it has
+				// handled the `MonitorEvent::Completed` for it, which we can only generate while
+				// we still hold the monitor, in `channel_monitor_updated` or when applying a
+				// post-close update whose persistence the `Persist` implementation completed
+				// synchronously. Archiving a monitor with in-flight updates would leave the
+				// `ChannelManager` with in-flight updates for a monitor that no longer exists,
+				// which is not allowed on restart, so we hold the monitor until all its updates
+				// are fully persisted and the corresponding events have been delivered.
+				let pending_monitor_updates =
+					monitor_holder.pending_monitor_updates.lock().unwrap();
+				if monitor_holder.has_pending_updates(&pending_monitor_updates)
+					|| self.has_pending_completed_event(&monitor_holder.monitor.channel_id())
+				{
+					return true;
+				}
 				let logger = WithChannelMonitor::from(&self.logger, &monitor_holder.monitor, None);
 				let (is_fully_resolved, _) =
 					monitor_holder.monitor.check_and_update_full_resolution_status(&logger);
