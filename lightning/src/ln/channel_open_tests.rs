@@ -34,6 +34,7 @@ use crate::util::config::{
 	ChannelConfigOverrides, ChannelConfigUpdate, ChannelHandshakeConfigUpdate, UserConfig,
 };
 use crate::util::errors::APIError;
+use crate::util::ser::Writeable;
 use crate::util::test_utils::{self, TestLogger};
 
 use bitcoin::constants::ChainHash;
@@ -1995,6 +1996,98 @@ pub fn test_invalid_funding_tx() {
 	};
 	check_spends!(spend_tx, tx);
 	mine_transaction(&nodes[1], &spend_tx);
+}
+
+#[xtest(feature = "_externalize_tests")]
+pub fn test_invalid_funding_tx_spend_with_many_outputs() {
+	// If our counterparty gives us a funding outpoint which doesn't pay to our funding script,
+	// they can spend it with any transaction they like. If such a transaction looks like a
+	// commitment transaction, we watch all of its outputs, including any at an index which
+	// doesn't fit in an `OutPoint`, which previously panicked when registering them with the
+	// `chain::Filter` on reload. Such outputs should be skipped when loading the monitor
+	// instead.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister, new_chain_monitor, node_b_reload);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	nodes[0].node.create_channel(node_b_id, 100_000, 10_000, 42, None, None).unwrap();
+	let open_channel_msg = get_event_msg!(nodes[0], MessageSendEvent::SendOpenChannel, node_b_id);
+	handle_and_accept_open_channel(&nodes[1], node_a_id, &open_channel_msg);
+	nodes[0].node.handle_accept_channel(
+		node_b_id,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendAcceptChannel, node_a_id),
+	);
+
+	let (temporary_channel_id, mut tx, _) =
+		create_funding_transaction(&nodes[0], &node_b_id, 100_000, 42);
+
+	// Make the confirmed funding transaction pay to a script our counterparty can spend alone.
+	let wit_program_script: ScriptBuf =
+		channelmonitor::deliberately_bogus_accepted_htlc_witness_program().into();
+	for output in tx.output.iter_mut() {
+		output.script_pubkey = ScriptBuf::new_p2wsh(&wit_program_script.wscript_hash());
+	}
+
+	nodes[0]
+		.node
+		.funding_transaction_generated_unchecked(temporary_channel_id, node_b_id, tx.clone(), 0)
+		.unwrap();
+	nodes[1].node.handle_funding_created(
+		node_a_id,
+		&get_event_msg!(nodes[0], MessageSendEvent::SendFundingCreated, node_b_id),
+	);
+	check_added_monitors(&nodes[1], 1);
+	let chan_id = expect_channel_pending_event(&nodes[1], &node_a_id);
+	nodes[0].node.handle_funding_signed(
+		node_b_id,
+		&get_event_msg!(nodes[1], MessageSendEvent::SendFundingSigned, node_a_id),
+	);
+	check_added_monitors(&nodes[0], 1);
+	expect_channel_pending_event(&nodes[0], &node_b_id);
+
+	let expected_err = "funding tx had wrong script/value or output index";
+	confirm_transaction_at(&nodes[1], &tx, 1);
+
+	let reason = ClosureReason::ProcessingError { err: expected_err.to_string() };
+	check_closed_event(&nodes[1], 1, reason, &[node_a_id], 100_000);
+
+	// Now confirm a spend of the (bogus) funding transaction which has the `nSequence` and
+	// `nLockTime` of a commitment transaction and one more output than an `OutPoint` can index.
+	let spend_tx = Transaction {
+		version: Version::TWO,
+		lock_time: LockTime::from_consensus(0x2000_0000),
+		input: vec![TxIn {
+			previous_output: BitcoinOutPoint { txid: tx.compute_txid(), vout: 0 },
+			script_sig: ScriptBuf::new(),
+			sequence: Sequence(0x8000_0000),
+			witness: Witness::from_slice(
+				&channelmonitor::deliberately_bogus_accepted_htlc_witness(),
+			),
+		}],
+		output: vec![
+			TxOut { value: Amount::from_sat(1), script_pubkey: ScriptBuf::new() };
+			u16::MAX as usize + 2
+		],
+	};
+	check_spends!(spend_tx, tx; allow_nonstandard: true);
+	mine_transaction(&nodes[1], &spend_tx);
+
+	let spend_txid = spend_tx.compute_txid();
+	assert!(get_monitor!(nodes[1], chan_id)
+		.get_outputs_to_watch()
+		.iter()
+		.any(|(txid, _)| *txid == spend_txid));
+
+	// Reloading the node registers the monitor's watched outputs with the `chain::Filter`, which
+	// is where we previously panicked on the out-of-range indices.
+	let node_b_ser = nodes[1].node.encode();
+	let mon_ser = get_monitor!(nodes[1], chan_id).encode();
+	reload_node!(nodes[1], node_b_ser, &[&mon_ser], persister, new_chain_monitor, node_b_reload);
 }
 
 #[xtest(feature = "_externalize_tests")]
