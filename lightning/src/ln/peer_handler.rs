@@ -777,7 +777,7 @@ const OUTBOUND_BUFFER_SIZE_LIMIT_STASH_READS: usize = OUTBOUND_BUFFER_SIZE_LIMIT
 /// we'll handle between passes, a peer which sends us messages faster than we call
 /// `process_events` could thus cause us to buffer an unbounded amount of response data for
 /// it, amplifying the messages it sends us.
-const MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS: usize = 32;
+const MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS: usize = 8;
 
 struct Peer {
 	channel_encryptor: PeerChannelEncryptor,
@@ -4732,11 +4732,11 @@ mod tests {
 		// Check that each peer has received the expected number of channel updates and channel
 		// announcements. Note that A will have stashed part of B's backfill, as B sends it more
 		// than `MAX_MSGS_PER_PEER_BETWEEN_PROCESS_EVENTS` messages per iteration, so B lags
-		// behind A by a couple of channels at this point.
+		// behind A by several channels at this point.
 		assert_eq!(cfgs[0].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 108);
 		assert_eq!(cfgs[0].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 54);
-		assert_eq!(cfgs[1].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 104);
-		assert_eq!(cfgs[1].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 52);
+		assert_eq!(cfgs[1].routing_handler.chan_upds_recvd.load(Ordering::Acquire), 90);
+		assert_eq!(cfgs[1].routing_handler.chan_anns_recvd.load(Ordering::Acquire), 46);
 	}
 
 	#[test]
