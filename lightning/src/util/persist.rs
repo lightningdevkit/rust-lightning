@@ -894,14 +894,19 @@ impl<ChannelSigner: EcdsaChannelSigner, K: KVStoreSync + ?Sized> Persist<Channel
 	) -> chain::ChannelMonitorUpdateStatus {
 		// As in the `MonitorUpdatingPersister` implementations, a fresh monitor must not be
 		// written under a key which has an archived monitor: archiving the fresh monitor would
-		// overwrite the archived one.
+		// overwrite the archived one. Because a monitor's key fully determines its channel ID, a
+		// channel ID collision with an archived monitor is refused as well, keeping a reused
+		// channel ID from reentering the store under a different key.
 		let monitor_key = monitor_name.to_key();
 		match self.list(
 			ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
 			ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
 		) {
 			Ok(archived_keys) => {
-				if archived_keys.iter().any(|key| key == monitor_key.as_str()) {
+				if archived_keys.iter().any(|key| {
+					MonitorName::from_str(key).map(|name| name.channel_id()).ok()
+						== Some(monitor.channel_id())
+				}) {
 					return chain::ChannelMonitorUpdateStatus::InProgress;
 				}
 			},
@@ -1233,14 +1238,13 @@ where
 	fn persist_new_channel(
 		&self, monitor_name: MonitorName, monitor: &ChannelMonitor<ChannelSigner>,
 	) -> chain::ChannelMonitorUpdateStatus {
-		let monitor_key = monitor_name.to_key();
-		match poll_sync_future(self.0 .0.has_archived_monitor(monitor_key.as_str())) {
+		match poll_sync_future(self.0 .0.has_archived_monitor(monitor.channel_id())) {
 			Ok(false) => {},
 			Ok(true) => {
 				log_error!(
 					self.0 .0.logger,
-					"Refusing to persist new ChannelMonitor {}: an archived ChannelMonitor is \
-					stored under the same key. Persistence will be left in progress forever and \
+					"Refusing to persist new ChannelMonitor {}: an archived ChannelMonitor with \
+					the same channel ID exists. Persistence will be left in progress forever and \
 					the channel will not be able to make progress.",
 					monitor_name
 				);
@@ -1480,13 +1484,12 @@ where
 		notifier: Arc<Notifier>,
 	) {
 		let inner = Arc::clone(&self.0);
-		let monitor_key = monitor_name.to_key();
 		let channel_id = monitor.channel_id();
 		let completion = (monitor.channel_id(), monitor.get_latest_update_id());
 		let monitor_bytes = serialize_full_monitor(monitor, self.0.maximum_pending_updates);
 		let _runs_free = self.0.future_spawner.spawn(async move {
-			// The write is only queued once the check for an archived monitor under the same key
-			// completes, as a fresh monitor must never be written over an archived one. Unlike
+			// The write is only queued once the check for an archived monitor with the same
+			// channel ID completes, as a fresh monitor must never alias an archived one. Unlike
 			// `spawn_async_update_channel`, which queues its write on the calling thread to ensure
 			// writes are well-ordered, this write is queued from the spawned task, so a
 			// chain-sync full-monitor write for the same key (e.g. triggered by a block
@@ -1495,12 +1498,12 @@ where
 			// disk. The window is narrow and a regressed monitor is repaired by replaying blocks
 			// on restart; the `ChannelManager` will not queue monitor updates for the channel
 			// until this persistence completes.
-			match inner.has_archived_monitor(monitor_key.as_str()).await {
+			match inner.has_archived_monitor(channel_id).await {
 				Ok(false) => {},
 				Ok(true) => {
 					log_error!(
 						inner.logger,
-						"Refusing to persist new ChannelMonitor {channel_id}: an archived ChannelMonitor is stored under the same key. Persistence will be left in progress forever and the channel will not be able to make progress."
+						"Refusing to persist new ChannelMonitor {channel_id}: an archived ChannelMonitor with the same channel ID exists. Persistence will be left in progress forever and the channel will not be able to make progress."
 					);
 					return;
 				},
@@ -1905,16 +1908,20 @@ impl<
 		Ok(())
 	}
 
-	// Returns whether an archived `ChannelMonitor` is stored under the given key.
+	// Returns whether an archived `ChannelMonitor` exists for the given `ChannelId`.
 	//
-	// A fresh monitor must never be persisted under a key which has an archived monitor: when
-	// the fresh monitor is ultimately archived, it would overwrite the archived monitor,
-	// defeating the purpose of archiving.
-	async fn has_archived_monitor(&self, monitor_key: &str) -> Result<bool, io::Error> {
+	// A fresh monitor must never be persisted which aliases an archived monitor: when the fresh
+	// monitor is ultimately archived, it would overwrite the archived monitor, defeating the
+	// purpose of archiving. Because a monitor's storage key fully determines its channel ID, this
+	// also keeps a channel ID whose monitor was archived from reentering the store under a
+	// different key.
+	async fn has_archived_monitor(&self, channel_id: ChannelId) -> Result<bool, io::Error> {
 		let primary = ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE;
 		let secondary = ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE;
 		let archived_monitor_keys = self.kv_store.list(primary, secondary).await?;
-		Ok(archived_monitor_keys.iter().any(|key| key == monitor_key))
+		Ok(archived_monitor_keys.iter().any(|key| {
+			MonitorName::from_str(key).map(|name| name.channel_id()).ok() == Some(channel_id)
+		}))
 	}
 
 	// Queues a write of the given serialized `ChannelMonitor` under the key for `monitor_name`,
@@ -2170,6 +2177,18 @@ impl MonitorName {
 		}
 	}
 
+	/// Returns the [`ChannelId`] of the channel a monitor stored under this name belongs to.
+	///
+	/// A monitor is stored under [`MonitorName::V1Channel`] only if its channel ID is derived from
+	/// its funding outpoint, and under [`MonitorName::V2Channel`] otherwise, so the channel ID is
+	/// fully determined by the name.
+	fn channel_id(self) -> ChannelId {
+		match self {
+			MonitorName::V1Channel(outpoint) => ChannelId::v1_from_funding_outpoint(outpoint),
+			MonitorName::V2Channel(channel_id) => channel_id,
+		}
+	}
+
 	/// Returns the storage key for this `MonitorName` without allocating.
 	///
 	/// The result matches the [`Display`] representation, but is written into a buffer which is
@@ -2314,6 +2333,7 @@ mod tests {
 	use crate::util::test_channel_signer::TestChannelSigner;
 	use crate::util::test_utils::{self, TestStore};
 	use bitcoin::hashes::hex::FromHex;
+	use bitcoin::hashes::Hash;
 	use core::cmp;
 
 	const EXPECTED_UPDATES_PER_PAYMENT: u64 = 5;
@@ -2999,6 +3019,112 @@ mod tests {
 			.unwrap(),
 			archived_monitor_bytes
 		);
+	}
+
+	// Confirm that persisting a new monitor whose channel ID matches an archived monitor's is
+	// refused even though its storage key does not: a v1 channel ID is the funding txid with the
+	// output index XORed into its last two bytes, so a peer can open a channel whose funding
+	// outpoint maps to an archived channel's ID, and a v2 channel ID is derived from the peers'
+	// basepoints. A monitor persisted under such a channel ID would be indistinguishable from the
+	// archived channel's on any lookup by channel ID.
+	#[test]
+	fn refuses_new_monitor_reusing_archived_channel_id() {
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let kv_store = TestStore::new(false);
+		let persister = MonitorUpdatingPersister::new(
+			&kv_store,
+			&chanmon_cfgs[0].logger,
+			100,
+			&chanmon_cfgs[0].keys_manager,
+			&chanmon_cfgs[0].keys_manager,
+			&chanmon_cfgs[0].tx_broadcaster,
+			&chanmon_cfgs[0].fee_estimator,
+		);
+		let mut node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let chain_mon_0 = test_utils::TestChainMonitor::new(
+			Some(&chanmon_cfgs[0].chain_source),
+			&chanmon_cfgs[0].tx_broadcaster,
+			&chanmon_cfgs[0].logger,
+			&chanmon_cfgs[0].fee_estimator,
+			&persister,
+			&chanmon_cfgs[0].keys_manager,
+		);
+		node_cfgs[0].chain_monitor = chain_mon_0;
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+		let _ = create_announced_chan_between_nodes(&nodes, 0, 1);
+		send_payment(&nodes[0], &vec![&nodes[1]][..], 8_000_000);
+
+		let persisted_chan_data = persister.read_all_channel_monitors_with_updates().unwrap();
+		assert_eq!(persisted_chan_data.len(), 1);
+		let (_, monitor) = &persisted_chan_data[0];
+		let monitor_name = monitor.persistence_key();
+		let channel_id = monitor.channel_id();
+		let MonitorName::V1Channel(funding_outpoint) = monitor_name else {
+			panic!("Expected a v1 channel monitor");
+		};
+		let monitor_key = monitor_name.to_string();
+
+		Persist::<TestChannelSigner>::archive_persisted_channel(&persister, monitor_name);
+		let archived_monitor_bytes = KVStoreSync::read(
+			&kv_store,
+			ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+			ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+			&monitor_key,
+		)
+		.unwrap();
+
+		// Flipping the same bit in both the funding txid and the output index yields a distinct
+		// outpoint with the same v1 channel ID, as the output index is XORed into the txid's last
+		// two bytes when the channel ID is derived.
+		let mut alias_txid = funding_outpoint.txid.to_byte_array();
+		alias_txid[31] ^= 1;
+		let alias_outpoint =
+			OutPoint { txid: Txid::from_byte_array(alias_txid), index: funding_outpoint.index ^ 1 };
+		assert_ne!(alias_outpoint, funding_outpoint);
+		assert_eq!(ChannelId::v1_from_funding_outpoint(alias_outpoint), channel_id);
+		let alias_key = MonitorName::V1Channel(alias_outpoint).to_string();
+
+		let status = Persist::<TestChannelSigner>::persist_new_channel(
+			&persister,
+			MonitorName::V1Channel(alias_outpoint),
+			monitor,
+		);
+		assert_eq!(status, ChannelMonitorUpdateStatus::InProgress);
+		assert!(KVStoreSync::read(
+			&kv_store,
+			CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+			&alias_key,
+		)
+		.is_err());
+		assert_eq!(
+			KVStoreSync::read(
+				&kv_store,
+				ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+				ARCHIVED_CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+				&monitor_key,
+			)
+			.unwrap(),
+			archived_monitor_bytes
+		);
+
+		// A fresh v2 monitor whose channel ID matches the archived v1 monitor's is equally
+		// refused, so a channel ID cannot be reused across channel versions either.
+		let status = Persist::<TestChannelSigner>::persist_new_channel(
+			&persister,
+			MonitorName::V2Channel(channel_id),
+			monitor,
+		);
+		assert_eq!(status, ChannelMonitorUpdateStatus::InProgress);
+		assert!(KVStoreSync::read(
+			&kv_store,
+			CHANNEL_MONITOR_PERSISTENCE_PRIMARY_NAMESPACE,
+			CHANNEL_MONITOR_PERSISTENCE_SECONDARY_NAMESPACE,
+			&channel_id.to_string(),
+		)
+		.is_err());
 	}
 
 	// Confirm that the default `Persist` implementation over a `KVStoreSync` also refuses to
