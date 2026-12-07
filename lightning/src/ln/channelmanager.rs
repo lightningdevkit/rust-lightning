@@ -5119,6 +5119,14 @@ impl<
 		convert_channel_err_internal(err, chan_id, |reason, msg| {
 			let logger = WithChannelContext::from(&self.logger, &chan.context, None);
 
+			// If the initial `ChannelMonitor` persistence is still pending we can't track the
+			// closing `ChannelMonitorUpdate` as in-flight below. Until we process background
+			// events on startup this cannot be the case as all channels we loaded have a
+			// persisted `ChannelMonitor` (even if they have yet to be told), and the closing
+			// update is queued as a background event which relies on it being tracked.
+			let initial_mon_persist_pending = chan.is_awaiting_initial_mon_persist()
+				&& self.background_events_processed_since_startup.load(Ordering::Acquire);
+
 			let mut shutdown_res = if let Some(res) = coop_close_shutdown_res {
 				log_info!(logger, "Closed channel cooperatively");
 				res
@@ -5136,6 +5144,21 @@ impl<
 					chan.context.get_counterparty_node_id(),
 					update,
 				);
+				if initial_mon_persist_pending {
+					// The closing update was handed to the `chain::Watch` above so that the
+					// `ChannelMonitor` it holds gets closed, but we don't track it as in-flight.
+					// If we restart before the initial `ChannelMonitor` persistence completes
+					// there is no `ChannelMonitor` to replay it against, which we'd have to
+					// treat as a lost `ChannelMonitor` and refuse to load, rather than forgetting
+					// the channel like we do for one which is still open. If the initial
+					// `ChannelMonitor` is persisted but the update is not, we'll see a
+					// `ChannelMonitor` without a channel on startup and close it again.
+					log_debug!(
+						logger,
+						"Not tracking closing update, initial ChannelMonitor persistence is pending"
+					);
+					in_flight_monitor_updates.remove(&chan_id);
+				}
 			}
 			// If there's a possibility that we need to generate further monitor updates for this
 			// channel, we need to store the last update_id of it. However, we don't want to insert
@@ -20578,8 +20601,9 @@ impl<
 				}
 			} else if channel.is_awaiting_initial_mon_persist() {
 				// If we were persisted and shut down while the initial ChannelMonitor persistence
-				// was in-progress, we never broadcasted the funding transaction and can still
-				// safely discard the channel.
+				// was in-progress, we can still safely discard the channel: without a
+				// `ChannelMonitor` nothing in it is claimable. For a V1 outbound channel this
+				// additionally implies the funding transaction was never broadcast.
 				channel_closures.push_back((
 					events::Event::ChannelClosed {
 						channel_id: channel.context.channel_id(),
