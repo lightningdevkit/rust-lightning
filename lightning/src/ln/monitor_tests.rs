@@ -2490,10 +2490,10 @@ fn test_revoked_counterparty_aggregated_claims() {
 #[test]
 fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	// A zero-fee commitment transaction's shared anchor output is anyone-can-spend, and a
-	// transaction spending it can pad its witness to the five elements we look for when
-	// detecting counterparty spends of revoked HTLC transactions. Ensure such an anchor spend
-	// paying an unspendable output does not cause us to claim it, as the resulting bogus claim
-	// would render the justice transactions we build for the revoked HTLCs unconfirmable.
+	// transaction spending it can pay to the revocable script we look for when detecting
+	// counterparty spends of revoked HTLC outputs. Ensure such an anchor spend does not cause us
+	// to claim its output, as the resulting worthless claim would be merged into the justice
+	// transactions we build for the revoked HTLCs.
 	let mut chanmon_cfgs = create_chanmon_cfgs(2);
 	// Required to broadcast a revoked commitment transaction.
 	chanmon_cfgs[0].keys_manager.disable_revocation_policy_check = true;
@@ -2517,11 +2517,14 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	route_payment(&nodes[0], &[&nodes[1]], 1000);
 
 	// Have the P2A anchor output of A's commitment transaction spent in the same block the
-	// commitment confirms, with a five-element witness, paying an unspendable output at the
-	// spending input's index. This used to trip the revoked HTLC detection, poisoning the
-	// justice transactions built for the revoked HTLCs in the same block.
+	// commitment confirms, with a five-element witness, paying a revocable output (with the same
+	// script as A's to_self output) at the spending input's index. This passes the revocable
+	// output check of the revoked HTLC detection, but must not trip it as the anchor output is
+	// not an HTLC we know about.
 	let anchor_index = as_revoked_txn[0].output.iter()
 		.position(|out| out.script_pubkey == chan_utils::shared_anchor_script_pubkey()).unwrap();
+	let revokeable_p2wsh = as_revoked_txn[0].output.iter()
+		.max_by_key(|out| out.value).unwrap().script_pubkey.clone();
 	let anchor_spend = Transaction {
 		version: Version::non_standard(3),
 		lock_time: LockTime::ZERO,
@@ -2534,7 +2537,7 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 		}],
 		output: vec![TxOut {
 			value: as_revoked_txn[0].output[anchor_index].value,
-			script_pubkey: ScriptBuf::new_op_return(&[]),
+			script_pubkey: revokeable_p2wsh,
 		}],
 	};
 	check_spends!(anchor_spend, as_revoked_txn[0]; allow_nonstandard: true);
@@ -2544,7 +2547,7 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 	check_added_monitors(&nodes[1], 1);
 
 	// B claims the revoked to_self and HTLC outputs of A's commitment transaction, and the
-	// anchor spend must not result in a bogus claim of its unspendable output.
+	// anchor spend must not result in a claim of its output.
 	let claim_txn = nodes[1].tx_broadcaster.txn_broadcast();
 	assert_eq!(claim_txn.len(), 2);
 	for claim in claim_txn.iter() {
@@ -2573,6 +2576,140 @@ fn test_p2a_anchor_spend_cannot_trigger_revoked_htlc_claims() {
 			amount_satoshis: 3_000,
 		},
 	]), sorted_vec(nodes[1].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+}
+
+fn do_test_revoked_htlc_timeout_tx_preimage_witness(keyed_anchors: bool, p2a_anchor: bool) {
+	// Our signature for a counterparty's HTLC-Timeout transaction also satisfies the preimage
+	// path of the offered HTLC output it spends, which does not require a signature from the
+	// counterparty. Thus, once our counterparty has learned the preimage, they can confirm an
+	// HTLC-Timeout transaction with the three-element witness of a preimage claim. Ensure that we
+	// still claim the output of such a transaction when it spends a revoked commitment
+	// transaction.
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	// Required to broadcast a revoked commitment transaction.
+	chanmon_cfgs[1].keys_manager.disable_revocation_policy_check = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut user_config = test_default_channel_config();
+	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = keyed_anchors;
+	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = p2a_anchor;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(user_config.clone()), Some(user_config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let coinbase_tx = provide_anchor_reserves(&nodes);
+
+	let (_, _, chan_id, funding_tx) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+
+	// Route an HTLC from B to A, and have A claim it, providing B with the preimage and revoking
+	// B's commitment transaction containing the HTLC.
+	let payment_preimage = route_payment(&nodes[1], &[&nodes[0]], 3_000_000).0;
+	let revoked_local_txn = get_local_commitment_txn!(nodes[1], chan_id);
+	check_spends!(revoked_local_txn[0], funding_tx);
+	claim_payment(&nodes[1], &[&nodes[0]], payment_preimage);
+
+	let chan_feerate = get_feerate!(nodes[0], nodes[1], chan_id) as u64;
+	let channel_type_features = get_channel_type_features!(nodes[0], nodes[1], chan_id);
+
+	// Have B build the HTLC-Timeout transaction spending its revoked commitment transaction.
+	mine_transaction(&nodes[1], &revoked_local_txn[0]);
+	check_closed_event(&nodes[1], 1, ClosureReason::CommitmentTxConfirmed, &[nodes[0].node.get_our_node_id()], 1000000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+	connect_blocks(&nodes[1], TEST_FINAL_CLTV);
+	if keyed_anchors || p2a_anchor {
+		handle_bump_htlc_event(&nodes[1], 1);
+	}
+	let mut revoked_htlc_timeout = {
+		let mut txn = nodes[1].tx_broadcaster.unique_txn_broadcast();
+		assert_eq!(txn.len(), 1);
+		txn.pop().unwrap()
+	};
+	check_spends!(revoked_htlc_timeout, revoked_local_txn[0], coinbase_tx);
+	assert_ne!(revoked_htlc_timeout.lock_time, LockTime::ZERO);
+
+	// Swap the timeout witness (<> <A's sig> <B's sig> <> <witness script>) for a preimage one
+	// (<A's sig> <preimage> <witness script>), which leaves the transaction's txid unchanged.
+	let revoked_htlc_timeout_txid = revoked_htlc_timeout.compute_txid();
+	let timeout_witness = revoked_htlc_timeout.input[0].witness.clone();
+	assert_eq!(timeout_witness.len(), 5);
+	revoked_htlc_timeout.input[0].witness = Witness::from_slice(&[
+		timeout_witness.nth(1).unwrap(), &payment_preimage.0[..], timeout_witness.nth(4).unwrap(),
+	]);
+	check_spends!(revoked_htlc_timeout, revoked_local_txn[0], coinbase_tx);
+	assert_eq!(revoked_htlc_timeout.compute_txid(), revoked_htlc_timeout_txid);
+
+	// Once the HTLC has expired, confirm B's revoked commitment transaction, which A punishes.
+	connect_blocks(&nodes[0], revoked_htlc_timeout.lock_time.to_consensus_u32() - nodes[0].best_block_info().1);
+	mine_transaction(&nodes[0], &revoked_local_txn[0]);
+	check_closed_event(&nodes[0], 1, ClosureReason::CommitmentTxConfirmed, &[nodes[1].node.get_our_node_id()], 1000000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	let to_remote_conf_height = nodes[0].best_block_info().1 + ANTI_REORG_DELAY - 1;
+
+	let as_commitment_claim_txn = nodes[0].tx_broadcaster.txn_broadcast();
+	assert_eq!(as_commitment_claim_txn.len(), 2);
+	for claim in as_commitment_claim_txn.iter() {
+		assert_eq!(claim.input.len(), 1);
+		check_spends!(claim, revoked_local_txn[0]);
+	}
+	assert_ne!(as_commitment_claim_txn[0].input[0].previous_output, as_commitment_claim_txn[1].input[0].previous_output);
+
+	let commitment_tx_fee = chan_feerate *
+		(chan_utils::commitment_tx_base_weight(&channel_type_features) + chan_utils::COMMITMENT_TX_WEIGHT_PER_HTLC) / 1000;
+	let anchor_outputs_value = if keyed_anchors { channel::ANCHOR_OUTPUT_VALUE_SATOSHI * 2 } else { 0 };
+	let to_remote_balance = Balance::ClaimableAwaitingConfirmations {
+		// to_remote output in B's revoked commitment
+		amount_satoshis: 1_000_000 - 500_000 - commitment_tx_fee - anchor_outputs_value,
+		confirmation_height: to_remote_conf_height,
+		source: BalanceSource::CounterpartyForceClosed,
+	};
+	let to_self_balance = Balance::CounterpartyRevokedOutputClaimable {
+		// to_self output in B's revoked commitment
+		amount_satoshis: 500_000 - 3_000,
+	};
+	let htlc_balance = Balance::CounterpartyRevokedOutputClaimable {
+		amount_satoshis: 3_000,
+	};
+	assert_eq!(sorted_vec(vec![to_remote_balance.clone(), to_self_balance.clone(), htlc_balance.clone()]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	// B then confirms its HTLC-Timeout transaction with the preimage witness. A must claim its
+	// output through the revocation path, just as it would have with the timeout witness.
+	mine_transaction(&nodes[0], &revoked_htlc_timeout);
+	let as_htlc_claim_tx = {
+		let mut txn = nodes[0].tx_broadcaster.txn_broadcast();
+		assert_eq!(txn.len(), 1);
+		txn.pop().unwrap()
+	};
+	assert_eq!(as_htlc_claim_tx.input.len(), 1);
+	assert_eq!(as_htlc_claim_tx.input[0].previous_output,
+		bitcoin::OutPoint { txid: revoked_htlc_timeout_txid, vout: 0 });
+	check_spends!(as_htlc_claim_tx, revoked_htlc_timeout);
+	assert_eq!(sorted_vec(vec![to_remote_balance.clone(), to_self_balance.clone(), htlc_balance]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	mine_transaction(&nodes[0], &as_htlc_claim_tx);
+	let htlc_claim_balance = Balance::ClaimableAwaitingConfirmations {
+		amount_satoshis: as_htlc_claim_tx.output[0].value.to_sat(),
+		confirmation_height: nodes[0].best_block_info().1 + ANTI_REORG_DELAY - 1,
+		source: BalanceSource::CounterpartyForceClosed,
+	};
+	assert_eq!(sorted_vec(vec![to_remote_balance, to_self_balance.clone(), htlc_claim_balance]),
+		sorted_vec(nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances()));
+
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 3);
+	test_spendable_output(&nodes[0], &revoked_local_txn[0], false);
+	connect_blocks(&nodes[0], 2);
+	test_spendable_output(&nodes[0], &as_htlc_claim_tx, false);
+	assert_eq!(vec![to_self_balance],
+		nodes[0].chain_monitor.chain_monitor.get_monitor(chan_id).unwrap().get_claimable_balances());
+}
+
+#[test]
+fn test_revoked_htlc_timeout_tx_preimage_witness() {
+	do_test_revoked_htlc_timeout_tx_preimage_witness(false, false);
+	do_test_revoked_htlc_timeout_tx_preimage_witness(true, false);
+	do_test_revoked_htlc_timeout_tx_preimage_witness(false, true);
 }
 
 fn do_test_claimable_balance_correct_while_payment_pending(outbound_payment: bool, keyed_anchors: bool, p2a_anchor: bool) {

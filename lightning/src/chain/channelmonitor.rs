@@ -2871,8 +2871,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			} else {
 				debug_assert!(holder_timeout_spend_pending.is_none(),
 					"HTLCUpdate OnchainEvents should never appear for preimage claims");
-				debug_assert!(!htlc.offered || htlc_spend_pending.is_none() || !htlc_spend_pending.unwrap().1,
-					"We don't (currently) generate preimage claims against revoked outputs, where did you get one?!");
+				// Note that while we never claim revoked outputs with a preimage ourselves, our
+				// counterparty can confirm the HTLC-Timeout transaction of an HTLC they offered
+				// through the preimage path, so we may see a preimage spend of a revoked output
+				// here.
 				return Some(Balance::CounterpartyRevokedOutputClaimable {
 					amount_satoshis: htlc.amount_msat / 1000,
 				});
@@ -4994,12 +4996,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		let their_per_commitment_point = PublicKey::from_secret_key(
 			&self.onchain_tx_handler.secp_ctx, &per_commitment_key);
 
-		let revocation_pubkey = RevocationKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,
-			&self.holder_revocation_basepoint, &their_per_commitment_point);
-		let delayed_key = DelayedPaymentKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,
-			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key, &their_per_commitment_point);
-		let revokeable_redeemscript = chan_utils::get_revokeable_redeemscript(&revocation_pubkey,
-			self.counterparty_commitment_params.on_counterparty_tx_csv, &delayed_key);
+		let revokeable_redeemscript =
+			self.counterparty_revokable_redeemscript(&their_per_commitment_point);
 
 		let commitment_txid = &justice_tx.input[input_idx].previous_output.txid;
 		// Since there may be multiple counterparty commitment transactions for the same commitment
@@ -5039,6 +5037,26 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		self.current_holder_commitment_number
 	}
 
+	/// Returns the redeemscript of the revocable output which the counterparty's commitment
+	/// transaction and its second-stage HTLC transactions pay to for `per_commitment_point`.
+	fn counterparty_revokable_redeemscript(&self, per_commitment_point: &PublicKey) -> ScriptBuf {
+		let revocation_pubkey = RevocationKey::from_basepoint(
+			&self.onchain_tx_handler.secp_ctx,
+			&self.holder_revocation_basepoint,
+			per_commitment_point,
+		);
+		let delayed_key = DelayedPaymentKey::from_basepoint(
+			&self.onchain_tx_handler.secp_ctx,
+			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key,
+			per_commitment_point,
+		);
+		chan_utils::get_revokeable_redeemscript(
+			&revocation_pubkey,
+			self.counterparty_commitment_params.on_counterparty_tx_csv,
+			&delayed_key,
+		)
+	}
+
 	/// Attempts to claim a counterparty commitment transaction's outputs using the revocation key and
 	/// data in counterparty_claimable_outpoints. Will directly claim any HTLC outputs which expire at a
 	/// height > height + CLTV_SHARED_CLAIM_BUFFER. In any case, will install monitoring for
@@ -5075,11 +5093,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			let secret = self.get_secret(commitment_number).unwrap();
 			let per_commitment_key = ignore_error!(SecretKey::from_slice(&secret));
 			let per_commitment_point = PublicKey::from_secret_key(&self.onchain_tx_handler.secp_ctx, &per_commitment_key);
-			let revocation_pubkey = RevocationKey::from_basepoint(&self.onchain_tx_handler.secp_ctx,  &self.holder_revocation_basepoint, &per_commitment_point,);
-			let delayed_key = DelayedPaymentKey::from_basepoint(&self.onchain_tx_handler.secp_ctx, &self.counterparty_commitment_params.counterparty_delayed_payment_base_key, &PublicKey::from_secret_key(&self.onchain_tx_handler.secp_ctx, &per_commitment_key));
-
-			let revokeable_redeemscript = chan_utils::get_revokeable_redeemscript(&revocation_pubkey, self.counterparty_commitment_params.on_counterparty_tx_csv, &delayed_key);
-			let revokeable_p2wsh = revokeable_redeemscript.to_p2wsh();
+			let revokeable_p2wsh =
+				self.counterparty_revokable_redeemscript(&per_commitment_point).to_p2wsh();
 
 			// First, process non-htlc outputs (to_holder & to_counterparty)
 			for (idx, outp) in commitment_tx.output.iter().enumerate() {
@@ -5262,22 +5277,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			None => return (claimable_outpoints, to_counterparty_output_info),
 		};
 
-		let revocation_pubkey = RevocationKey::from_basepoint(
-			&self.onchain_tx_handler.secp_ctx,
-			&self.holder_revocation_basepoint,
-			&per_commitment_point,
-		);
-		let delayed_key = DelayedPaymentKey::from_basepoint(
-			&self.onchain_tx_handler.secp_ctx,
-			&self.counterparty_commitment_params.counterparty_delayed_payment_base_key,
-			&per_commitment_point,
-		);
-		let revokeable_p2wsh = chan_utils::get_revokeable_redeemscript(
-			&revocation_pubkey,
-			self.counterparty_commitment_params.on_counterparty_tx_csv,
-			&delayed_key,
-		)
-		.to_p2wsh();
+		let revokeable_p2wsh =
+			self.counterparty_revokable_redeemscript(&per_commitment_point).to_p2wsh();
 		for (idx, outp) in tx.output.iter().enumerate() {
 			if outp.script_pubkey == revokeable_p2wsh {
 				to_counterparty_output_info =
@@ -5364,15 +5365,24 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// https://lists.linuxfoundation.org/pipermail/lightning-dev/2022-April/003561.html).
 		//
 		// We make sure we're not vulnerable to this case by checking all inputs of the transaction,
-		// and claim those which spend an HTLC output of the commitment transaction, have a witness
-		// of 5 elements, and have a corresponding output at the same index within the transaction.
+		// and claim those which spend an HTLC output of the commitment transaction and have a
+		// corresponding revocable output at the same index within the transaction.
+		//
+		// Note that we cannot use the input witness to identify HTLC transactions. Our signature
+		// for the counterparty's HTLC-Timeout transaction also satisfies the preimage path of the
+		// offered HTLC script, which requires no signature from the counterparty. Thus, once they
+		// learn the preimage, they can confirm the HTLC-Timeout transaction with the three-element
+		// witness of a preimage claim rather than the five-element witness of a timeout claim.
+		let revokeable_p2wsh =
+			self.counterparty_revokable_redeemscript(&per_commitment_point).to_p2wsh();
 		for (idx, input) in tx.input.iter().enumerate() {
-			if input.previous_output.txid == *commitment_txid && input.witness.len() == 5 && tx.output.get(idx).is_some() {
-				// Anchor outputs of zero-fee commitment transactions can also be spent with a
-				// five-element witness without satisfying any HTLC script, in a transaction that
-				// is consensus-valid but nonstandard. Only claim outputs which spend an HTLC we
-				// know about, otherwise a bogus claim would be merged into our justice
-				// transactions, rendering them unconfirmable.
+			if input.previous_output.txid == *commitment_txid
+				&& tx.output.get(idx).is_some_and(|outp| outp.script_pubkey == revokeable_p2wsh)
+			{
+				// Anchor outputs of zero-fee commitment transactions can be spent by anyone,
+				// including to an output paying the revocable script. Only claim outputs which
+				// spend an HTLC we know about, otherwise a bogus claim would be merged into our
+				// justice transactions, rendering them unconfirmable.
 				let counterparty_htlcs = funding_spent.counterparty_claimable_outpoints
 					.get(commitment_txid)
 					.expect("HTLC outputs should be tracked for any revocable counterparty commitment transaction");

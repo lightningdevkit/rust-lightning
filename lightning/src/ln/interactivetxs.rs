@@ -144,6 +144,11 @@ pub(crate) enum AbortReason {
 	InvalidContribution(String),
 	/// A RBF is not available at this time.
 	RbfUnavailable(String),
+	/// We already signed a commitment transaction for the negotiated transaction in a negotiation
+	/// that was abandoned.
+	PreviouslySignedTransaction,
+	/// Too many negotiations were abandoned after we signed a commitment transaction for them.
+	TooManyAbandonedNegotiations,
 	/// Internal error
 	InternalError(&'static str),
 }
@@ -213,6 +218,12 @@ impl Display for AbortReason {
 			},
 			AbortReason::RbfUnavailable(text) => {
 				f.write_fmt(format_args!("Rejecting RBF attempt: {}", text))
+			},
+			AbortReason::PreviouslySignedTransaction => f.write_str(
+				"Negotiated transaction was already signed for in an abandoned negotiation",
+			),
+			AbortReason::TooManyAbandonedNegotiations => {
+				f.write_str("Too many negotiations were abandoned after we signed for them")
 			},
 			AbortReason::InternalError(text) => {
 				f.write_fmt(format_args!("Internal error: {}", text))

@@ -903,6 +903,96 @@ pub fn test_update_fee_that_saturates_subs() {
 }
 
 #[xtest(feature = "_externalize_tests")]
+pub fn test_update_add_htlc_checked_at_pending_inbound_feerate() {
+	do_test_update_add_htlc_checked_at_pending_inbound_feerate(false);
+	do_test_update_add_htlc_checked_at_pending_inbound_feerate(true);
+}
+
+fn do_test_update_add_htlc_checked_at_pending_inbound_feerate(anchors: bool) {
+	// Leave an inbound fee increase committed while waiting for the funder's revoke_and_ack,
+	// then check that additional HTLCs must leave enough balance for fees at the new rate.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut cfg = test_legacy_channel_config();
+	cfg.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = anchors;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(cfg.clone()), Some(cfg.clone())]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let channel_value = 100_000;
+	let push_msat = 90_000_000;
+	let chan =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, channel_value, push_msat);
+	let channel_id = chan.2;
+	let channel_type_features = get_channel_type_features!(nodes[0], nodes[1], channel_id);
+	let channel_reserve_msat =
+		get_holder_selected_channel_reserve_satoshis(channel_value, 0, &cfg, false).unwrap() * 1000;
+	let old_feerate = get_feerate!(nodes[0], nodes[1], channel_id);
+	let new_feerate = old_feerate * 4;
+
+	// Withhold the funder's revoke_and_ack for the first HTLC.
+	let first_htlc_msat = 2_000_000;
+	let (route, payment_hash, _, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], first_htlc_msat);
+	let onion = RecipientOnionFields::secret_only(payment_secret, first_htlc_msat);
+	let id = PaymentId(payment_hash.0);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let updates = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	nodes[1].node.handle_update_add_htlc(node_a_id, &updates.update_add_htlcs[0]);
+	nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &updates.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let (bs_raa, bs_cs) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_raa);
+	check_added_monitors(&nodes[0], 1);
+	nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &bs_cs);
+	check_added_monitors(&nodes[0], 1);
+	let _as_raa = get_event_msg!(nodes[0], MessageSendEvent::SendRevokeAndACK, node_b_id);
+
+	// Commit the fee increase while the fundee still awaits the withheld revoke_and_ack.
+	*chanmon_cfgs[0].fee_estimator.sat_per_kw.lock().unwrap() = new_feerate;
+	nodes[0].node.timer_tick_occurred();
+	check_added_monitors(&nodes[0], 1);
+	let updates = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	nodes[1].node.handle_update_fee(node_a_id, &updates.update_fee.unwrap());
+	nodes[1].node.handle_commitment_signed_batch_test(node_a_id, &updates.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let bs_raa = get_event_msg!(nodes[1], MessageSendEvent::SendRevokeAndACK, node_a_id);
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_raa);
+	check_added_monitors(&nodes[0], 1);
+	assert_eq!(get_feerate!(nodes[1], nodes[0], channel_id), old_feerate);
+
+	// Choose an HTLC that fits the reserve at the old rate but exceeds it at the new rate.
+	let anchor_value_msat = if anchors { 2 * ANCHOR_OUTPUT_VALUE_SATOSHI * 1000 } else { 0 };
+	let funder_balance_msat =
+		channel_value * 1000 - push_msat - first_htlc_msat - anchor_value_msat;
+	let old_fee_msat = commit_tx_fee_msat(old_feerate, 2, &channel_type_features);
+	let new_fee_msat = commit_tx_fee_msat(new_feerate, 2, &channel_type_features);
+	let second_htlc_msat = funder_balance_msat
+		- channel_reserve_msat
+		- old_fee_msat
+		- (new_fee_msat - old_fee_msat) / 2;
+	let (route, payment_hash, _, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], 100_000);
+	let onion = RecipientOnionFields::secret_only(payment_secret, 100_000);
+	let id = PaymentId(payment_hash.0);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+	let mut updates = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	updates.update_add_htlcs[0].amount_msat = second_htlc_msat;
+	nodes[1].node.handle_update_add_htlc(node_a_id, &updates.update_add_htlcs[0]);
+
+	assert!(nodes[1].node.list_channels().is_empty());
+	let err_msg = check_closed_broadcast(&nodes[1], 1, true).pop().unwrap();
+	assert_eq!(err_msg.data, "Remote HTLC add would put them under remote reserve value");
+	check_added_monitors(&nodes[1], 1);
+	let reason = ClosureReason::ProcessingError { err: err_msg.data };
+	check_closed_event(&nodes[1], 1, reason, &[node_a_id], channel_value);
+}
+
+#[xtest(feature = "_externalize_tests")]
 pub fn test_update_fee_with_fundee_update_add_htlc() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
