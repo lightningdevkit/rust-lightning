@@ -1,6 +1,6 @@
 //! Functional tests testing channel feerate handling.
 
-use crate::events::{ClosureReason, Event};
+use crate::events::{ClosureReason, Event, HTLCHandlingFailureType};
 use crate::ln::chan_utils::{
 	self, commitment_tx_base_weight, CommitmentTransaction, HTLCOutputInCommitment,
 	COMMITMENT_TX_WEIGHT_PER_HTLC,
@@ -17,7 +17,7 @@ use crate::ln::msgs::{
 use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::sign::ecdsa::EcdsaChannelSigner;
 use crate::types::features::ChannelTypeFeatures;
-use crate::util::config::UserConfig;
+use crate::util::config::{MaxDustHTLCExposure, UserConfig};
 use crate::util::errors::APIError;
 use crate::util::ser::Writeable;
 
@@ -470,6 +470,150 @@ pub fn test_update_fee_replacing_committed_update_fee() {
 	do_test_update_fee_replacing_committed_update_fee(false, false);
 	do_test_update_fee_replacing_committed_update_fee(true, false);
 	do_test_update_fee_replacing_committed_update_fee(true, true);
+}
+
+#[xtest(feature = "_externalize_tests")]
+pub fn test_update_fee_replacing_committed_update_fee_dust_htlc() {
+	// As in `test_update_fee_replacing_committed_update_fee`, the funder commits an `update_fee`
+	// and, before delivering the `revoke_and_ack` it owes us, announces a replacing one. Here the
+	// funder also gets a near-dust HTLC to us in flight across the replacing `update_fee`: it is
+	// only trimmed from our latest commitment at the dust-buffered feerate, so our dust exposure
+	// check must consider the committed feerate rather than only the newer, merely-announced one,
+	// under which the HTLC is not dust and would be accepted and forwarded.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let mut dust_limit_config = test_default_channel_config();
+	// The default test feerate is 253 sat/kw, at which a single near-dust HTLC's exposure is well
+	// under the default limit, so pick a fixed limit which the near-dust HTLC used here breaches
+	// only when its dust exposure is checked at the committed feerate.
+	dust_limit_config.channel_config.max_dust_htlc_exposure =
+		MaxDustHTLCExposure::FixedLimitMsat(2_000_000);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, Some(dust_limit_config)]);
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+	let node_b_id = nodes[1].node.get_our_node_id();
+
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	let initial_feerate = *chanmon_cfgs[0].fee_estimator.sat_per_kw.lock().unwrap();
+	let committed_feerate = initial_feerate * 4;
+	let final_feerate = initial_feerate + 20;
+
+	// A                                        B
+	// update_fee/commitment_signed          ->
+	//                                       <- revoke_and_ack/(1) commitment_signed
+	// (1) delivered, (2) update_fee/        ->
+	//     commitment_signed
+	//                                       <- revoke_and_ack
+	// send payment (holding cell)           -.
+	// (2) delivered, (3) update_add_htlc/   ->
+	//     commitment_signed
+	//                                       <- revoke_and_ack
+	// update_fee                            -> (replacing, never committed)
+	// (raa for (1)) delivered               ->
+	//                                       <- (4) commitment_signed
+	// (4) delivered                         ->
+	//                                       <- revoke_and_ack
+	//                                       -> HTLC processing fails it
+	//                                       <- update_fail_htlc/(5) commitment_signed
+	// The protocol allows A to send the last update_fee before delivering the `revoke_and_ack` B
+	// is waiting on, though LDK only sends it after (3), so we generate it manually as in
+	// `test_multi_flight_update_fee`. B's latest commitment uses the feerate A committed before
+	// that update_fee, and B must check the dust exposure of the HTLC A sent in (3) against it
+	// too.
+	let (route, payment_hash, _, payment_secret) =
+		get_route_and_payment_hash!(nodes[0], nodes[1], 2_500_000);
+
+	*chanmon_cfgs[0].fee_estimator.sat_per_kw.lock().unwrap() = initial_feerate + 10;
+	nodes[0].node.timer_tick_occurred();
+	check_added_monitors(&nodes[0], 1);
+	let as_first_update = get_htlc_update_msgs(&nodes[0], &node_b_id);
+
+	nodes[1].node.handle_update_fee(node_a_id, as_first_update.update_fee.as_ref().unwrap());
+	nodes[1]
+		.node
+		.handle_commitment_signed_batch_test(node_a_id, &as_first_update.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let (bs_first_raa, bs_first_cs) = get_revoke_commit_msgs(&nodes[1], &node_a_id);
+
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_first_raa);
+	check_added_monitors(&nodes[0], 1);
+
+	*chanmon_cfgs[0].fee_estimator.sat_per_kw.lock().unwrap() = committed_feerate;
+	nodes[0].node.timer_tick_occurred();
+	check_added_monitors(&nodes[0], 1);
+	let as_second_update = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	assert_eq!(as_second_update.update_fee.as_ref().unwrap().feerate_per_kw, committed_feerate);
+
+	nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &bs_first_cs);
+	check_added_monitors(&nodes[0], 1);
+	let as_first_raa = get_event_msg!(nodes[0], MessageSendEvent::SendRevokeAndACK, node_b_id);
+
+	// A cannot generate a new commitment while awaiting our `revoke_and_ack`, so the payment
+	// queues up in its holding cell and is only sent once we respond, riding a commitment which
+	// does not itself commit a new feerate.
+	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let payment_id = PaymentId(payment_hash.0);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id).unwrap();
+
+	nodes[1].node.handle_update_fee(node_a_id, as_second_update.update_fee.as_ref().unwrap());
+	nodes[1]
+		.node
+		.handle_commitment_signed_batch_test(node_a_id, &as_second_update.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let bs_second_raa = get_event_msg!(nodes[1], MessageSendEvent::SendRevokeAndACK, node_a_id);
+
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_second_raa);
+	check_added_monitors(&nodes[0], 1);
+	let as_third_update = get_htlc_update_msgs(&nodes[0], &node_b_id);
+	assert!(as_third_update.update_fee.is_none());
+	assert_eq!(as_third_update.update_add_htlcs.len(), 1);
+
+	nodes[1].node.handle_update_add_htlc(node_a_id, &as_third_update.update_add_htlcs[0]);
+	nodes[1]
+		.node
+		.handle_commitment_signed_batch_test(node_a_id, &as_third_update.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+	let bs_third_raa = get_event_msg!(nodes[1], MessageSendEvent::SendRevokeAndACK, node_a_id);
+	nodes[0].node.handle_revoke_and_ack(node_b_id, &bs_third_raa);
+	check_added_monitors(&nodes[0], 1);
+
+	let update_fee = msgs::UpdateFee { channel_id: chan_id, feerate_per_kw: final_feerate };
+	nodes[1].node.handle_update_fee(node_a_id, &update_fee);
+
+	nodes[1].node.handle_revoke_and_ack(node_a_id, &as_first_raa);
+	check_added_monitors(&nodes[1], 1);
+	assert_eq!(get_feerate!(nodes[1], nodes[0], chan_id), committed_feerate);
+	let bs_third_cs = get_htlc_update_msgs(&nodes[1], &node_a_id);
+
+	nodes[0].node.handle_commitment_signed_batch_test(node_b_id, &bs_third_cs.commitment_signed);
+	check_added_monitors(&nodes[0], 1);
+	let as_third_raa = get_event_msg!(nodes[0], MessageSendEvent::SendRevokeAndACK, node_b_id);
+
+	// Our latest commitment uses the committed feerate, at which the in-flight HTLC is trimmed
+	// once the dust buffer is applied, so we must fail it instead of forwarding it.
+	nodes[1].node.handle_revoke_and_ack(node_a_id, &as_third_raa);
+	check_added_monitors(&nodes[1], 1);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	nodes[1].logger.assert_log(
+		"lightning::ln::channel",
+		format!(
+			"Cannot accept value that would put our total dust exposure at {} over the limit {} on counterparty commitment tx",
+			3_049_000, 2_000_000
+		),
+		1,
+	);
+
+	// We fail the HTLC back to the funder rather than forwarding it.
+	expect_htlc_handling_failed_destinations!(
+		nodes[1].node.get_and_clear_pending_events(),
+		&[HTLCHandlingFailureType::Receive { payment_hash }]
+	);
+	let bs_fourth_update = get_htlc_update_msgs(&nodes[1], &node_a_id);
+	assert!(bs_fourth_update.update_add_htlcs.is_empty());
+	assert_eq!(bs_fourth_update.update_fail_htlcs.len(), 1);
+	check_added_monitors(&nodes[1], 1);
 }
 
 #[xtest(feature = "_externalize_tests")]

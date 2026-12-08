@@ -12,7 +12,7 @@
 //! Further functional tests which test blockchain reorganizations.
 
 use crate::sign::{ecdsa::EcdsaChannelSigner, OutputSpender, SignerProvider, SpendableOutputDescriptor};
-use crate::chain::Watch;
+use crate::chain::{ChannelMonitorUpdateStatus, Watch};
 use crate::chain::channelmonitor::{Balance, BalanceSource, ChannelMonitor, ChannelMonitorUpdateStep, HolderCommitmentTransactionBalance, ANTI_REORG_DELAY, ARCHIVAL_DELAY_BLOCKS, COUNTERPARTY_CLAIMABLE_WITHIN_BLOCKS_PINNABLE, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::chain::transaction::OutPoint;
 use crate::chain::chaininterface::{ConfirmationTarget, LowerBoundedFeeEstimator, compute_feerate_sat_per_1000_weight};
@@ -484,6 +484,75 @@ fn archive_monitor_with_pending_closure_event() {
 	}
 
 	// Now that the `ChannelManager` knows the channel is closed, the monitor can be archived.
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 0);
+
+	// Remove the corresponding outputs and transactions the chain source is
+	// watching. This is to make sure the `Drop` function assertions pass.
+	nodes[1].chain_source.remove_watched_txn_and_outputs(
+		OutPoint { txid: funding_tx.compute_txid(), index: 0 },
+		funding_tx.output[0].script_pubkey.clone(),
+	);
+}
+
+#[test]
+fn archive_monitor_with_in_flight_update() {
+	// Test that we don't archive a `ChannelMonitor` while a `ChannelMonitorUpdate` for it is still
+	// being persisted.
+	//
+	// A channel which never advanced its commitment state and holds no funds is archived as soon as
+	// it is closed, so the `ChannelMonitorUpdate` closing it may still be in flight when we consider
+	// archiving the monitor. The `ChannelManager` tracks the update as in-flight until it sees the
+	// `MonitorEvent::Completed` for it, which the `ChainMonitor` can only generate while it still
+	// holds the monitor, so archiving it first leaves the `ChannelManager` with an in-flight update
+	// for which no `ChannelMonitor` exists, which is not allowed on startup.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let node_a_id = nodes[0].node.get_our_node_id();
+
+	// Open a channel inbound to nodes[1] with nothing pushed to it and never confirm the funding
+	// transaction, so that nodes[1]'s monitor will be archivable as soon as the channel is closed.
+	let funding_tx = create_chan_between_nodes_with_value_init(&nodes[0], &nodes[1], 1_000_000, 0);
+	let chan_id = nodes[1].node.list_channels()[0].channel_id;
+
+	// Force-close the channel, with the persistence of the resulting `ChannelMonitorUpdate` left in
+	// progress.
+	chanmon_cfgs[1].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	let message = "Channel force-closed".to_owned();
+	nodes[1].node.force_close_broadcasting_latest_txn(&chan_id, &node_a_id, message.clone()).unwrap();
+	check_added_monitors(&nodes[1], 1);
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[1], 1, reason, false, &[node_a_id], 1_000_000);
+	let (_, close_update_id) = nodes[1].chain_monitor.get_latest_mon_update_id(chan_id);
+
+	// The channel was never announced, so the only message we send is the error to our peer.
+	let close_ev = nodes[1].node.get_and_clear_pending_msg_events();
+	assert_eq!(close_ev.len(), 1);
+	match close_ev[0] {
+		MessageSendEvent::HandleError { ref node_id, .. } => assert_eq!(*node_id, node_a_id),
+		_ => panic!("Unexpected event"),
+	}
+
+	// Applying our force-close `ChannelMonitorUpdate` caused the monitor to queue a redundant closure
+	// `MonitorEvent`, which the `ChannelManager` processes right away. The update itself, however,
+	// is still in flight, so the monitor must not be archived yet.
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	assert!(nodes[1].chain_monitor.chain_monitor.get_claimable_balances(&[]).is_empty());
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 1);
+
+	// Once the update completes and the `ChannelManager` has processed the resulting
+	// `MonitorEvent::Completed`, the monitor can be archived.
+	nodes[1].chain_monitor.chain_monitor.channel_monitor_updated(chan_id, close_update_id).unwrap();
+	// Until the `ChannelManager` has handled the resulting `MonitorEvent::Completed`, it still
+	// tracks the update as in-flight, so the monitor must not be archived yet.
+	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
+	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 1);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
+	check_added_monitors(&nodes[1], 0);
 	nodes[1].chain_monitor.chain_monitor.archive_fully_resolved_channel_monitors();
 	assert_eq!(nodes[1].chain_monitor.chain_monitor.list_monitors().len(), 0);
 

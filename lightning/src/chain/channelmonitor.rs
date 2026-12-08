@@ -2149,8 +2149,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	}
 
 	/// Loads the funding txo and outputs to watch into the given `chain::Filter` by repeatedly
-	/// calling `chain::Filter::register_output` and `chain::Filter::register_tx` until all outputs
-	/// have been registered.
+	/// calling `chain::Filter::register_output` and `chain::Filter::register_tx` until all
+	/// registrable outputs have been registered. Watched outputs whose index cannot be
+	/// represented in an [`OutPoint`] are skipped.
 	#[rustfmt::skip]
 	pub fn load_outputs_to_watch<F: Deref, L: Deref>(&self, filter: &F, logger: &L)
 	where
@@ -2166,8 +2167,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		}
 		for (txid, outputs) in lock.get_outputs_to_watch().iter() {
 			for (index, script_pubkey) in outputs.iter() {
-				assert!(*index <= u16::MAX as u32);
-				let outpoint = OutPoint { txid: *txid, index: *index as u16 };
+				// We watch every output of a commitment-lookalike spend of a funding outpoint, and
+				// for an inbound V1 channel the peer names the funding outpoint without us ever
+				// seeing the funding transaction, so such a spend can have arbitrarily many
+				// outputs, including indices larger than an `OutPoint` can represent. No output
+				// we'd ever need to claim can sit at such an index, so skip them rather than fail
+				// to load the monitor.
+				let index = match u16::try_from(*index) {
+					Ok(index) => index,
+					Err(_) => {
+						log_error!(logger, "Skipping watched output {}:{} as its index does not fit in an outpoint", txid, index);
+						continue;
+					},
+				};
+				let outpoint = OutPoint { txid: *txid, index };
 				log_trace!(logger, "Registering outpoint {} with the filter to monitor spend", outpoint);
 				filter.register_output(WatchedOutput {
 					block_hash: None,
@@ -7551,5 +7564,96 @@ mod tests {
 		log_info!(context_logger, "This is an error");
 		logger.assert_log_context_contains("lightning::chain::channelmonitor::tests", Some(dummy_key), Some(chan_id), 6);
 	}
+
+	#[test]
+	fn test_load_outputs_to_watch_skips_unrepresentable_indices() {
+		// Monitors written by versions which treated any commitment-lookalike spend of the funding
+		// outpoint as a counterparty commitment transaction could contain watched output indices
+		// which don't fit in an `OutPoint`. Loading such a monitor must skip those entries rather
+		// than refuse to start.
+		let secp_ctx = Secp256k1::new();
+		let dummy_key =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[42; 32]).unwrap());
+		let keys = InMemorySigner::new(
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			true,
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			SecretKey::from_slice(&[41; 32]).unwrap(),
+			[41; 32],
+			[0; 32],
+			[0; 32],
+		);
+		let counterparty_pubkeys = ChannelPublicKeys {
+			funding_pubkey: dummy_key,
+			revocation_basepoint: RevocationBasepoint::from(dummy_key),
+			payment_point: dummy_key,
+			delayed_payment_basepoint: DelayedPaymentBasepoint::from(dummy_key),
+			htlc_basepoint: HtlcBasepoint::from(dummy_key),
+		};
+		let funding_outpoint = OutPoint { txid: Txid::all_zeros(), index: u16::MAX };
+		let channel_id = ChannelId::v1_from_funding_outpoint(funding_outpoint);
+		let channel_parameters = ChannelTransactionParameters {
+			holder_pubkeys: keys.pubkeys(&secp_ctx),
+			holder_selected_contest_delay: 66,
+			is_outbound_from_holder: true,
+			counterparty_parameters: Some(CounterpartyChannelTransactionParameters {
+				pubkeys: counterparty_pubkeys,
+				selected_contest_delay: 67,
+			}),
+			funding_outpoint: Some(funding_outpoint),
+			splice_parent_funding_txid: None,
+			channel_type_features: ChannelTypeFeatures::only_static_remote_key(),
+			channel_value_satoshis: 0,
+		};
+		let shutdown_script = ShutdownScript::new_p2wpkh_from_pubkey(dummy_key);
+		let best_block = BestBlock::from_network(Network::Testnet);
+		let monitor = ChannelMonitor::new(
+			Secp256k1::new(),
+			keys,
+			Some(shutdown_script.into_inner()),
+			0,
+			&ScriptBuf::new(),
+			&channel_parameters,
+			true,
+			0,
+			HolderCommitmentTransaction::dummy(0, funding_outpoint, Vec::new()),
+			best_block,
+			dummy_key,
+			channel_id,
+			false,
+		);
+
+		let bogus_txid = Txid::from_byte_array([42; 32]);
+		{
+			let mut inner = monitor.inner.lock().unwrap();
+			inner.outputs_to_watch.insert(
+				bogus_txid,
+				vec![(0, ScriptBuf::new()), (u16::MAX as u32 + 1, ScriptBuf::new())],
+			);
+		}
+
+		struct RecordingFilter(crate::sync::Mutex<Vec<OutPoint>>);
+		impl crate::chain::Filter for RecordingFilter {
+			fn register_tx(&self, _: &Txid, _: &bitcoin::script::Script) {}
+			fn register_output(&self, output: crate::chain::WatchedOutput) {
+				self.0.lock().unwrap().push(output.outpoint);
+			}
+		}
+		let filter = RecordingFilter(crate::sync::Mutex::new(Vec::new()));
+		let logger = TestLogger::new();
+		monitor.load_outputs_to_watch(&&filter, &&logger);
+
+		let registered = filter.0.lock().unwrap();
+		let mut registered_for_bogus_tx = registered
+			.iter()
+			.filter(|outpoint| outpoint.txid == bogus_txid)
+			.map(|outpoint| outpoint.index);
+		assert_eq!(registered_for_bogus_tx.next(), Some(0));
+		assert_eq!(registered_for_bogus_tx.next(), None);
+	}
+
 	// Further testing is done in the ChannelManager integration tests.
 }

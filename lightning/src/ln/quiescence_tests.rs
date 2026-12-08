@@ -1,7 +1,7 @@
 use crate::chain::ChannelMonitorUpdateStatus;
 use crate::events::{Event, HTLCHandlingFailureType};
 use crate::ln::channel::DISCONNECT_PEER_AWAITING_RESPONSE_TICKS;
-use crate::ln::channelmanager::PaymentId;
+use crate::ln::channelmanager::{PaymentId, RAACommitmentOrder};
 use crate::ln::channelmanager::RecipientOnionFields;
 use crate::ln::functional_test_utils::*;
 use crate::ln::msgs;
@@ -286,6 +286,94 @@ fn test_quiescence_waits_for_async_signer_and_monitor_update() {
 
 	// After exiting quiescence, we should be able to resume payments from nodes[0].
 	send_payment(&nodes[0], &[&nodes[1]], payment_amount);
+}
+
+#[test]
+fn test_quiescence_waits_for_commitment_signed_after_reload() {
+	do_test_quiescence_waits_for_commitment_signed_after_reload(false);
+	do_test_quiescence_waits_for_commitment_signed_after_reload(true);
+}
+
+fn do_test_quiescence_waits_for_commitment_signed_after_reload(counterparty_initiated: bool) {
+	// Test that we still wait for the `commitment_signed` our counterparty owes us before sending
+	// `stfu` if we restart after receiving their `revoke_and_ack`. Otherwise, our counterparty
+	// could withhold it and have us negotiate a splice while our latest holder commitment is
+	// missing an HTLC that is included in the holder commitment for the new funding transaction.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister, chain_monitor);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_0_reload;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	// First get both nodes off the starting state so we don't have to deal with `channel_ready`
+	// retransmissions on reconnect.
+	send_payment(&nodes[0], &[&nodes[1]], 100_000);
+
+	let payment_amount = 1_000_000;
+	let (route, payment_hash, _, payment_secret) =
+		get_route_and_payment_hash!(&nodes[0], &nodes[1], payment_amount);
+	let onion = RecipientOnionFields::secret_only(payment_secret);
+	let payment_id = PaymentId(payment_hash.0);
+	nodes[0].node.send_payment_with_route(route, payment_hash, onion, payment_id).unwrap();
+	check_added_monitors(&nodes[0], 1);
+
+	let update_add = get_htlc_update_msgs(&nodes[0], &node_id_1);
+	nodes[1].node.handle_update_add_htlc(node_id_0, &update_add.update_add_htlcs[0]);
+	nodes[1].node.handle_commitment_signed_batch_test(node_id_0, &update_add.commitment_signed);
+	check_added_monitors(&nodes[1], 1);
+
+	// Only deliver the `revoke_and_ack` to nodes[0]. Its HTLC is now committed, but its holder
+	// commitment won't include it until it receives the `commitment_signed` from nodes[1].
+	let (revoke_and_ack, _) = get_revoke_commit_msgs(&nodes[1], &node_id_0);
+	nodes[0].node.handle_revoke_and_ack(node_id_1, &revoke_and_ack);
+	check_added_monitors(&nodes[0], 1);
+
+	let encoded_monitor = get_monitor!(nodes[0], chan_id).encode();
+	reload_node!(
+		nodes[0],
+		&nodes[0].node.encode(),
+		&[&encoded_monitor],
+		persister,
+		chain_monitor,
+		node_0_reload
+	);
+	nodes[1].node.peer_disconnected(node_id_0);
+
+	connect_nodes(&nodes[0], &nodes[1]);
+	let reestablish_0 = get_chan_reestablish_msgs!(nodes[0], nodes[1]).pop().unwrap();
+	let reestablish_1 = get_chan_reestablish_msgs!(nodes[1], nodes[0]).pop().unwrap();
+	nodes[0].node.handle_channel_reestablish(node_id_1, &reestablish_1);
+	let _ = handle_chan_reestablish_msgs!(nodes[0], nodes[1]);
+	nodes[1].node.handle_channel_reestablish(node_id_0, &reestablish_0);
+	let commit_sig = handle_chan_reestablish_msgs!(nodes[1], nodes[0]).2.unwrap().commitment_signed;
+
+	// nodes[0] must not send `stfu` while it is still owed the `commitment_signed`, whether it
+	// wants to become quiescent itself or is responding to its counterparty. An honest
+	// counterparty would not send `stfu` at this point, so we craft one.
+	if counterparty_initiated {
+		let stfu = msgs::Stfu { channel_id: chan_id, initiator: true };
+		nodes[0].node.handle_stfu(node_id_1, &stfu);
+	} else {
+		nodes[0].node.maybe_propose_quiescence(&node_id_1, &chan_id).unwrap();
+	}
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+
+	// Once it receives the `commitment_signed`, it can finally send `stfu`.
+	nodes[0].node.handle_commitment_signed_batch_test(node_id_1, &commit_sig);
+	check_added_monitors(&nodes[0], 1);
+	let msg_events = nodes[0].node.get_and_clear_pending_msg_events();
+	assert_eq!(msg_events.len(), 2, "{msg_events:?}");
+	assert!(matches!(msg_events[0], MessageSendEvent::SendRevokeAndACK { .. }));
+	if let MessageSendEvent::SendStfu { msg, .. } = &msg_events[1] {
+		assert_eq!(msg.initiator, !counterparty_initiated);
+	} else {
+		panic!("Unexpected message {:?}", msg_events[1]);
+	}
 }
 
 #[test]
