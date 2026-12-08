@@ -32,10 +32,32 @@
  * The LSPS2 service now waits for all parts of a fixed-size payment before
    forwarding it over a JIT channel, rather than forwarding an incomplete
    payment in some cases (#5721).
+ * On-chain spends made after a multi-input on-chain spend is split now avoid
+   spurious extra fee bumps and potentially wasteful additional fees (#5489).
  * `OnionMessenger` now reserves some buffer space for connected peers, ensuring
    peers awaiting connection can't use all the available buffer space (#5644).
  * Peers which send a second `update_fee` before an earlier `update_fee` is
    fully committed no longer risk spurious force-closure (#5731).
+ * `PeerManager` now limits message processing between `process_events` calls,
+   limiting potential in-message-handler message queues (#5783).
+
+## Security
+0.2.9 fixes a funds-burn vulnerability for nodes using the alpha async signing
+feature which accept channels from untrusted nodes, as well as several
+denial-of-service vulnerabilities for nodes with untrusted counterparties.
+ * A malicious channel counterparty can no longer burn channel value to fees by
+   initiating a channel with a bogus feerate update when using the alpha async
+   signing feature (#5785).
+ * A channel counterparty which withholds a `commitment_signed` until a restart
+   can no longer cause LDK to repeatedly panic after a splice (#5784).
+ * A malicious counterparty which reuses the `channel_id` of an archived channel
+   can no longer cause `ChannelManager` to panic on deserialization in rare
+   cases (#5786).
+ * A malicious counterparty creating a 65537-output transaction spending a
+   claimed funding output can no longer cause LDK to panic (#5782).
+ * When using async persistence, a counterparty closing a channel while its
+   `ChannelMonitor` persistence is still in progress can no longer leave the
+   `ChannelManager` unable to load on restart (#5787, #5788).
 
 Thanks to Project Loupe, Anthropic's OSS Scanner, Martin Saposnic, and Erick
 Cestari for reporting issues fixed in this release, some of them duplicatively.
