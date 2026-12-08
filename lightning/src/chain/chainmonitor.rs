@@ -779,9 +779,7 @@ where
 		self.pending_monitor_events.lock().unwrap().iter().any(
 			|(_, event_channel_id, events, _)| {
 				event_channel_id == channel_id
-					&& events
-						.iter()
-						.any(|event| matches!(event, MonitorEvent::Completed { .. }))
+					&& events.iter().any(|event| matches!(event, MonitorEvent::Completed { .. }))
 			},
 		)
 	}

@@ -22800,9 +22800,14 @@ mod tests {
 				inbound_channel_request_counter,
 				..
 			} => {
-				node
-					.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter, 43, None)
-					.unwrap();
+				node.accept_inbound_channel(
+					&temporary_channel_id,
+					&counterparty_node_id,
+					inbound_channel_request_counter,
+					43,
+					None,
+				)
+				.unwrap();
 				accepted.set(true);
 				core::future::ready(Ok::<(), ReplayEvent>(()))
 			},
@@ -22841,9 +22846,14 @@ mod tests {
 				inbound_channel_request_counter,
 				..
 			} => {
-				node
-					.accept_inbound_channel(&temporary_channel_id, &counterparty_node_id, inbound_channel_request_counter, 45, None)
-					.unwrap();
+				node.accept_inbound_channel(
+					&temporary_channel_id,
+					&counterparty_node_id,
+					inbound_channel_request_counter,
+					45,
+					None,
+				)
+				.unwrap();
 				accepted.set(true);
 				Ok(())
 			},
