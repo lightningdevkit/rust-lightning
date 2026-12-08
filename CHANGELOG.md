@@ -1,4 +1,4 @@
-# 0.2.9 - Nov XX, 2026 - "XXX"
+# 0.2.9 - Dec 8, 2026 - "The Tsunami"
 
 ## API Updates
  * When using async persistence, `ChannelMonitorUpdate`s which are applied after
@@ -38,13 +38,24 @@
    peers awaiting connection can't use all the available buffer space (#5644).
  * Peers which send a second `update_fee` before an earlier `update_fee` is
    fully committed no longer risk spurious force-closure (#5731).
+ * A channel counterparty can no longer add HTLCs which take its balance below
+   its channel reserve while a feerate increase it sent is pending (#XXXX).
+ * A channel counterparty can no longer exceed our limits on the number and
+   total value of inbound HTLCs by delaying its `revoke_and_ack` (#XXXX).
  * `PeerManager` now limits message processing between `process_events` calls,
-   limiting potential in-message-handler message queues (#5783).
+   limiting potential in-message-handler message queues (#5783, #5791).
 
 ## Security
-0.2.9 fixes a funds-burn vulnerability for nodes using the alpha async signing
-feature which accept channels from untrusted nodes, as well as several
-denial-of-service vulnerabilities for nodes with untrusted counterparties.
+0.2.9 fixes two funds-loss vulnerabilities for nodes with untrusted
+counterparties (one of which only affects nodes accepting inbound splices), a
+funds-burn vulnerability for nodes using the alpha async signing feature which
+accept channels from untrusted nodes, as well as several denial-of-service
+vulnerabilities for nodes with untrusted counterparties.
+ * A malicious channel counterparty which broadcasts a revoked commitment
+   transaction can no longer steal the value of HTLCs it offered us by
+   confirming its HTLC-timeout transactions with a preimage witness (#XXXX).
+ * A malicious splice counterparty can no longer steal pending HTLC values or
+   cause LDK to panic by re-negotiating a previously-aborted splice (#XXXX).
  * A malicious channel counterparty can no longer burn channel value to fees by
    initiating a channel with a bogus feerate update when using the alpha async
    signing feature (#5785).
