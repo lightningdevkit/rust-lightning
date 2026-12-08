@@ -137,6 +137,11 @@ pub(crate) enum AbortReason {
 	DuplicateFundingOutput,
 	/// More than one funding (shared) input found.
 	DuplicateFundingInput,
+	/// We already signed a commitment transaction for the negotiated transaction in a negotiation
+	/// that was abandoned.
+	PreviouslySignedTransaction,
+	/// Too many negotiations were abandoned after we signed a commitment transaction for them.
+	TooManyAbandonedNegotiations,
 	/// Internal error
 	InternalError(&'static str),
 }
@@ -196,6 +201,12 @@ impl Display for AbortReason {
 				f.write_str("More than one funding output found")
 			},
 			AbortReason::DuplicateFundingInput => f.write_str("More than one funding input found"),
+			AbortReason::PreviouslySignedTransaction => f.write_str(
+				"Negotiated transaction was already signed for in an abandoned negotiation",
+			),
+			AbortReason::TooManyAbandonedNegotiations => {
+				f.write_str("Too many negotiations were abandoned after we signed for them")
+			},
 			AbortReason::InternalError(text) => {
 				f.write_fmt(format_args!("Internal error: {}", text))
 			},
