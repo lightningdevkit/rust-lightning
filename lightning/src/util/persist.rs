@@ -980,7 +980,6 @@ where
 		notifier: Arc<Notifier>,
 	) {
 		let inner = Arc::clone(&self.0);
-		let monitor_key = monitor_name.to_string();
 		let channel_id = monitor.channel_id();
 		let completion = (monitor.channel_id(), monitor.get_latest_update_id());
 		let monitor_bytes = serialize_full_monitor(monitor, self.0.maximum_pending_updates);
