@@ -5926,7 +5926,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// by the counterparty (ie. LocalAnnounced HTLCs)
 		// Don't include the extra fee spike buffer HTLC in calculations
 		let fee_spike_buffer_htlc = 0;
-		let (remote_stats, remote_htlcs) = self
+		let (remote_stats, _remote_htlcs) = self
 			.get_next_remote_commitment_stats(
 				funding,
 				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
@@ -5939,25 +5939,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			.map_err(|()| {
 				ChannelError::close(String::from("Remote HTLC add would overdraw remaining funds"))
 			})?;
-
-		let inbound_htlcs_count = remote_htlcs.iter().filter(|htlc| !htlc.outbound).count();
-		let inbound_htlcs_value_msat: u64 = remote_htlcs
-			.iter()
-			.filter_map(|htlc| (!htlc.outbound).then_some(htlc.amount_msat))
-			.sum();
-
-		if inbound_htlcs_count > self.holder_max_accepted_htlcs as usize {
-			return Err(ChannelError::close(format!(
-				"Remote tried to push more than our max accepted HTLCs ({})",
-				self.holder_max_accepted_htlcs,
-			)));
-		}
-		if inbound_htlcs_value_msat > self.holder_max_htlc_value_in_flight_msat {
-			return Err(ChannelError::close(format!(
-				"Remote HTLC add would put them over our max HTLC value ({})",
-				self.holder_max_htlc_value_in_flight_msat,
-			)));
-		}
 
 		// Check that the remote can afford to pay for this HTLC on-chain at the current
 		// feerate_per_kw, while maintaining their channel reserve (as required by the spec).
@@ -5985,7 +5966,7 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 		// Here we check two things 1) that our local commitment still has at least 1 output
 		// (particularly relevant in 0-reserve channels), and 2) that the counterparty can
 		// still afford the fee on our commitment if they are the funder.
-		let (_local_stats, _local_htlcs) = self
+		let (_local_stats, local_htlcs) = self
 			.get_next_local_commitment_stats(
 				funding,
 				Some(HTLCAmountDirection { outbound: false, amount_msat: msg.amount_msat }),
@@ -5998,6 +5979,27 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			.map_err(|()| {
 				ChannelError::close(String::from("Balance exhausted on local commitment"))
 			})?;
+
+		// Include `LocalRemoved` HTLCs, which remain in our commitment until the counterparty
+		// acknowledges their removal with a revoke_and_ack.
+		let inbound_htlcs_count = local_htlcs.iter().filter(|htlc| !htlc.outbound).count();
+		let inbound_htlcs_value_msat: u64 = local_htlcs
+			.iter()
+			.filter_map(|htlc| (!htlc.outbound).then_some(htlc.amount_msat))
+			.sum();
+
+		if inbound_htlcs_count > self.holder_max_accepted_htlcs as usize {
+			return Err(ChannelError::close(format!(
+				"Remote tried to push more than our max accepted HTLCs ({})",
+				self.holder_max_accepted_htlcs,
+			)));
+		}
+		if inbound_htlcs_value_msat > self.holder_max_htlc_value_in_flight_msat {
+			return Err(ChannelError::close(format!(
+				"Remote HTLC add would put them over our max HTLC value ({})",
+				self.holder_max_htlc_value_in_flight_msat,
+			)));
+		}
 
 		Ok(())
 	}
