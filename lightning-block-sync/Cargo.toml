@@ -24,7 +24,7 @@ tokio = [ "dep:tokio", "bitreq?/async" ]
 bitcoin = "0.32.2"
 lightning = { version = "0.3.0", path = "../lightning" }
 tokio = { version = "1.35", features = [ "io-util", "net", "time", "rt" ], optional = true }
-serde_json = { version = "1.0", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 bitreq = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
