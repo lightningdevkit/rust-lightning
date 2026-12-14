@@ -202,6 +202,7 @@ impl<'a> StaticInvoiceBuilder<'a> {
 }
 
 /// A semantically valid [`StaticInvoice`] that hasn't been signed.
+#[derive(Clone)]
 pub struct UnsignedStaticInvoice {
 	bytes: Vec<u8>,
 	experimental_bytes: Vec<u8>,
