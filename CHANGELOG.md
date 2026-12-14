@@ -171,6 +171,82 @@ GitHub regularly.
    LDK (#5687).
 
 
+# 0.2.9 - Dec 8, 2026 - "The Tsunami"
+
+## API Updates
+ * When using async persistence, `ChannelMonitorUpdate`s which are applied after
+   channel closure are now written to disk, fixing some update-tracking bugs.
+   Note that this means, on startup, when applying `ChannelMonitorUpdate`s on
+   disk, `ChannelMonitor::update_monitor` is expected to occasionally `Err`.
+   This should be treated as non-fatal and the `Result` ignored (#5663).
+ * Static invoice servers now mark forwarded invoice requests with the new
+   `forwarded_message` onion message TLV, ignoring any which loop back (#5720).
+ * Documentation for `PaymentId` has been updated to clarify that an ID must
+   only be reused to retry the same payment for the same amount (#5635).
+
+## Bug Fixes
+ * A reorg immediately after force-closure or learning the preimage for an HTLC
+   on a force-closed channel can no longer cause `ChannelMonitor` to stop
+   broadcasting and fee-bumping its claim (#5745).
+ * Payments for large values or for BOLT 12 invoices over very long routes are
+   now failed earlier to avoid infinite retries (#5287).
+ * Reused `channel_id`s no longer result in closed channel balances missing
+   from `ChainMonitor::get_claimable_balances` (#5675).
+ * Concurrent retries of a payment while a second payment is sent can no longer
+   overpay or exceed `max_total_routing_fee_msat` in rare cases (#5408).
+ * A crash while `MonitorUpdatingPersister` archives a `ChannelMonitor` can no
+   longer result in a stale `ChannelMonitor` being loaded on restart (#5577).
+ * `ChannelMonitor`s for inbound channels with non-zero `push_msat` value
+   which are never funded are now properly archived (#5669).
+ * When loading a stale `ChannelManager`, just-forwarded or -sent HTLCs will no
+   longer be spuriously failed-back/failed in rare cases (#5741).
+ * Unanswered pending LSPS2 requests are now properly cleaned up on peer
+   disconnection, ensuring further messages are properly handled (#5672).
+ * The LSPS2 service now waits for all parts of a fixed-size payment before
+   forwarding it over a JIT channel, rather than forwarding an incomplete
+   payment in some cases (#5721).
+ * On-chain spends made after a multi-input on-chain spend is split now avoid
+   spurious extra fee bumps and potentially wasteful additional fees (#5489).
+ * `OnionMessenger` now reserves some buffer space for connected peers, ensuring
+   peers awaiting connection can't use all the available buffer space (#5644).
+ * Peers which send a second `update_fee` before an earlier `update_fee` is
+   fully committed no longer risk spurious force-closure (#5731).
+ * A channel counterparty can no longer add HTLCs which take its balance below
+   its channel reserve while a feerate increase it sent is pending (#5801).
+ * A channel counterparty can no longer exceed our limits on the number and
+   total value of inbound HTLCs by delaying its `revoke_and_ack` (#5800).
+ * `PeerManager` now limits message processing between `process_events` calls,
+   limiting potential in-message-handler message queues (#5783, #5791).
+
+## Security
+0.2.9 fixes two funds-loss vulnerabilities for nodes with untrusted
+counterparties (one of which only affects nodes accepting inbound splices), a
+funds-burn vulnerability for nodes using the alpha async signing feature which
+accept channels from untrusted nodes, as well as several denial-of-service
+vulnerabilities for nodes with untrusted counterparties.
+ * A malicious channel counterparty which broadcasts a revoked commitment
+   transaction can no longer steal the value of HTLCs it offered us by
+   confirming its HTLC-timeout transactions with a preimage witness (#5802).
+ * A malicious splice counterparty can no longer steal pending HTLC values or
+   cause LDK to panic by re-negotiating a previously-aborted splice (#5803).
+ * A malicious channel counterparty can no longer burn channel value to fees by
+   initiating a channel with a bogus feerate update when using the alpha async
+   signing feature (#5785).
+ * A channel counterparty which withholds a `commitment_signed` until a restart
+   can no longer cause LDK to repeatedly panic after a splice (#5784).
+ * A malicious counterparty which reuses the `channel_id` of an archived channel
+   can no longer cause `ChannelManager` to panic on deserialization in rare
+   cases (#5786).
+ * A malicious counterparty creating a 65537-output transaction spending a
+   claimed funding output can no longer cause LDK to panic (#5782).
+ * When using async persistence, a counterparty closing a channel while its
+   `ChannelMonitor` persistence is still in progress can no longer leave the
+   `ChannelManager` unable to load on restart (#5787, #5788).
+
+Thanks to Project Loupe, Anthropic's OSS Scanner, Martin Saposnic, and Erick
+Cestari for reporting issues fixed in this release, some of them duplicatively.
+
+
 # 0.2.8 - Nov 10, 2026 - "Rising Tide"
 
 ## API Updates
@@ -266,6 +342,78 @@ Martin Saposnic, and Dickson Wu for reporting issues fixed in this release, some
 of them duplicatively.
 
 
+# 0.1.14 - Nov 10, 2026 - "The Storm"
+
+## API Updates
+ * `RouteHop::maybe_announced_channel` is now `false` for route hint hops which
+   do not match a known public channel, even if the hop's endpoints share a
+   public channel (#5503).
+
+## Bug Fixes
+ * A malicious counterparty can no longer cause us to broadcast an invalid
+   cooperative close transaction, avoiding the need to manually broadcast the
+   latest state via the `ChannelMonitor` (#5507, #5532).
+ * `ChannelMonitor` now better avoids attempting to claim HTLC outputs which
+   have already been spent on-chain, avoiding attempts at double-spends or
+   spurious `Event::BumpTransaction`s (#5501).
+ * Payments to one-hop blinded paths terminating with CLN nodes no longer fail
+   due to incorrect CLTV expiry (#5126).
+ * A memory leak in the synchronous `BackgroundProcessor` was fixed (#5508).
+ * Paying a malicious BOLT 11 invoice can no longer cause us to remove a public
+   channel from the network graph until restart (#5503).
+ * If a node restarts while a channel is cooperatively closing with remaining
+   pending inbound HTLC(s), the HTLC(s) can now be correctly failed, avoiding
+   force-closure (#5080).
+ * Delays in handling `Event::OpenChannelRequest` can no longer cause pending
+   channels to be lost (or, at worst, delays in the many-minutes can no longer
+   lead to funds-loss, #5545).
+ * Dropping the `ChannelManager::process_pending_events_async` future no longer
+   results in later event processing calls being spuriously ignored (#5264).
+ * SCID aliases now more durably avoid collisions with the real SCIDs, fixing a
+   very rare panic and `ChannelManager` deserialization failure (#5070).
+ * BOLT 11 invoices with an amount of >= 18,446,745 BTC and no SI prefix are now
+   rejected, rather than being treated as though they had no amount (#5338).
+ * `FilesystemStore` better handles I/O errors in list operations (#5270).
+ * Serialized `UnsignedInvoiceRequest` and `UnsignedBolt12Invoice` now
+   include experimental TLVs (#5291).
+ * `Bolt11Invoice`s which differ only in the signature's recovery ID, and thus
+   in the recovered payee, no longer compare as equal via `Ord` (#5516).
+
+## Security
+0.1.14 fixes several funds-loss vulnerabilities as well as several DoS
+vulnerabilities for nodes with untrusted counterparties.
+
+ * A malicious counterparty can no longer cause LDK to fail to claim a forwarded
+   HTLC on a force-closed channel by re-using the channel_id (#5562).
+ * A malicious peer can no longer prevent LDK from detecting relevant on-chain
+   transactions when syncing the chain using electrum (#5557).
+ * A malicious counterparty can no longer cause LDK to sign differing commitment
+   transactions at the same index, leading to potential loss of funds when using
+   async signing or async persistence (#5561).
+ * Nonstandard transactions that are exactly 64 bytes are no longer ignored in
+   electrum and esplora sync, preventing funds theft via HTLC claims (#5559).
+ * Multiple payments for the same payment hash can no longer cause LDK to
+   generate a spurious `PaymentClaimed` event or fail to deserialize the
+   `ChannelManager` in rare cases on startup (#5541).
+ * A channel counterparty which sends a spurious cooperative close signing
+   message while a channel fee update remains pending can no longer cause LDK to
+   spuriously panic (#5533).
+ * A channel counterparty which claims on-chain HTLCs with non-minimal witnesses
+   can no longer cause LDK to spuriously panic (#5531).
+ * A counterparty which reuses a previous funding outpoint can no longer cause
+   LDK to panic when using the `MonitorUpdatingPersister` (#5540).
+ * A channel counterparty sending redundant `announcement_signatures` messages
+   can no longer cause a blowup in our outbound bandwidth utilization,
+   potentially leading to DoS (#5529).
+ * A channel counterparty which has two channels with us and sends us an MPP
+   payment over both can no longer cause `ChannelManager` to panic on
+   deserialization after one of the channels has been archived (#5528).
+
+Thanks to Project Loupe, Anthropic's OSS Scanner, Erick Cestari, Matt Morehouse,
+Martin Saposnic, and Dickson Wu for reporting issues fixed in this release, some
+of them duplicatively.
+
+
 # 0.2.7 - Oct 1, 2026 - "LLMs vs Fuzzers"
 
 ## Bug Fixes
@@ -305,6 +453,39 @@ a malicious channel counterparty.
    the funding transaction to cause `lightning-transaction-sync`'s
    Electrum-based sync to pull a substantial quantity of transactions (#4867).
    Thanks to Project Loupe for reporting this issue.
+
+
+# 0.1.13 - Oct 1, 2026 - "LLMs Fuzz"
+
+## Bug Fixes
+ * When closing a channel which never confirmed and never had any funds via the
+   `ChainMonitor`, if a crash immediately follows the closure, deserializing the
+   `ChannelManager` no longer fails on startup (#4983).
+ * A race no longer exists when a channel which was force-closed by discovering
+   a commitment transaction on-chain can lead to the force-closure of other
+   channels or `Event::PaymentClaimed` missing until restart (#5030).
+ * In rare cases where a block is connected and immediately reorged out,
+   it is no longer possible for a phantom `Balance` to remain, preventing
+   `ChannelMonitor` archival (#5007).
+
+## Security
+0.1.13 fixes a funds-theft vulnerability that can be exploited by a malicious
+channel counterparty and two denial-of-service vulnerabilities that can be
+exploited by a malicious channel counterparty.
+ * If a counterparty acknowledges a channel state update then reconnects and
+   pretends not to have received it, they can no longer cause us to sign a
+   conflicting commitment transaction at the same index, avoiding a potential
+   avenue for funds-theft (#5057).
+   Thanks to both Project Loupe and Nishant Bansal for independently reporting
+   this issue.
+ * When accepting an inbound channel, our counterparty can no longer construct
+   the funding transaction to cause `lightning-transaction-sync`'s
+   Electrum-based sync to pull a substantial quantity of transactions (#4867).
+   Thanks to Project Loupe for reporting this issue.
+ * When a bogus payment HTLC is received which is immediately rejected, after
+   a second HTLC with the same `payment_hash` has been successfully forwarded,
+   `ChannelManager` can no longer be left in a state where it would be rejected
+   on deserialization. Thanks to Erick Cestari for reporting this issue (#4982).
 
 
 # 0.2.6 - Sep 9, 2026 - "The More You Dig"
