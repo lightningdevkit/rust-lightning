@@ -128,11 +128,24 @@ impl<MR: MessageRouter, L: Logger> OffersMessageFlow<MR, L> {
 	/// built and the static invoice is confirmed as persisted by the server, the underlying
 	/// [`AsyncReceiveOfferCache`] should be persisted using
 	/// [`Self::writeable_async_receive_offer_cache`] so we remember the offers we've built.
+	#[cfg(not(c_bindings))]
 	pub fn with_async_payments_offers_cache(
 		mut self, async_receive_offer_cache: AsyncReceiveOfferCache,
 	) -> Self {
 		self.async_receive_offer_cache = Mutex::new(async_receive_offer_cache);
 		self
+	}
+
+	/// If we are an async recipient, on startup we'll interactively build offers and static invoices
+	/// with an always-online node that will serve static invoices on our behalf. Once the offer is
+	/// built and the static invoice is confirmed as persisted by the server, the underlying
+	/// [`AsyncReceiveOfferCache`] should be persisted using
+	/// [`Self::writeable_async_receive_offer_cache`] so we remember the offers we've built.
+	#[cfg(c_bindings)]
+	pub fn with_async_payments_offers_cache(
+		&self, async_receive_offer_cache: AsyncReceiveOfferCache,
+	) {
+		*self.async_receive_offer_cache.lock().unwrap() = async_receive_offer_cache;
 	}
 
 	/// Sets the [`BlindedMessagePath`]s that we will use as an async recipient to interactively build

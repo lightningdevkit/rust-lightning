@@ -21730,8 +21730,11 @@ impl<
 			secp_ctx.clone(),
 			args.message_router,
 			args.logger.clone(),
-		)
-		.with_async_payments_offers_cache(async_receive_offer_cache);
+		);
+		#[cfg(not(c_bindings))]
+		let flow = flow.with_async_payments_offers_cache(async_receive_offer_cache);
+		#[cfg(c_bindings)]
+		flow.with_async_payments_offers_cache(async_receive_offer_cache);
 
 		let channel_manager = ChannelManager {
 			chain_hash,
