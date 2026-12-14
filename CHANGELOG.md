@@ -160,7 +160,7 @@ GitHub regularly.
  * HTLCs which are added in a commitment in a `ChannelMonitorUpdate` that
    is only applied after the block containing the commitment transaction
    confirms are now properly failed. This should not impact users of a
-  `ChainMonitor` which applies a `ChannelMonitorUpdate` immediately (#4434).
+   `ChainMonitor` which applies a `ChannelMonitorUpdate` immediately (#4434).
  * `ChannelMonitor::get_relevant_txids` (and, thus, `<ChainMonitor as Confirm>`)
    now correctly include the funding transaction, once confirmed, rather than
    the `ChannelMonitor` relying on the chain sync logic to provide funding
