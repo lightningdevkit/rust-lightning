@@ -102,10 +102,7 @@ use core::num::NonZeroU64;
 use core::str::FromStr;
 use core::time::Duration;
 
-#[cfg(not(c_bindings))]
 use crate::offers::invoice_request::InvoiceRequestBuilder;
-#[cfg(c_bindings)]
-use crate::offers::invoice_request::InvoiceRequestWithDerivedPayerSigningPubkeyBuilder;
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -165,36 +162,11 @@ impl Readable for OfferId {
 /// See [module-level documentation] for usage.
 ///
 /// [module-level documentation]: self
+#[derive(Clone)]
 pub struct OfferBuilder<'a, M: MetadataStrategy, T: secp256k1::Signing> {
 	offer: OfferContents,
 	metadata_strategy: core::marker::PhantomData<M>,
 	secp_ctx: Option<&'a Secp256k1<T>>,
-}
-
-/// Builds an [`Offer`] for the "offer to be paid" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-#[derive(Clone)]
-pub struct OfferWithExplicitMetadataBuilder<'a> {
-	offer: OfferContents,
-	metadata_strategy: core::marker::PhantomData<ExplicitMetadata>,
-	secp_ctx: Option<&'a Secp256k1<secp256k1::All>>,
-}
-
-/// Builds an [`Offer`] for the "offer to be paid" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-#[derive(Clone)]
-pub struct OfferWithDerivedMetadataBuilder<'a> {
-	offer: OfferContents,
-	metadata_strategy: core::marker::PhantomData<DerivedMetadata>,
-	secp_ctx: Option<&'a Secp256k1<secp256k1::All>>,
 }
 
 /// Indicates how [`Offer::metadata`] may be set.
@@ -207,12 +179,14 @@ pub trait MetadataStrategy {}
 ///
 /// This is not exported to bindings users as type-state markers are only meaningful as type
 /// parameters.
+#[derive(Clone)]
 pub struct ExplicitMetadata {}
 
 /// [`Offer::metadata`] will be derived.
 ///
 /// This is not exported to bindings users as type-state markers are only meaningful as type
 /// parameters.
+#[derive(Clone)]
 pub struct DerivedMetadata {}
 
 impl MetadataStrategy for ExplicitMetadata {}
@@ -400,7 +374,7 @@ macro_rules! offer_builder_methods { (
 	}
 
 	/// Builds an [`Offer`] from the builder's settings.
-	pub fn build($($self_mut)* $self: $self_type) -> Result<Offer, Bolt12SemanticError> {
+	pub fn build(mut $self) -> Result<Offer, Bolt12SemanticError> {
 		match $self.offer.amount {
 			Some(Amount::Bitcoin { amount_msats }) => {
 				if amount_msats == 0 || amount_msats > MAX_VALUE_MSAT {
@@ -424,7 +398,7 @@ macro_rules! offer_builder_methods { (
 		Ok($self.build_without_checks())
 	}
 
-	fn build_without_checks($($self_mut)* $self: $self_type) -> Offer {
+	fn build_without_checks(mut $self) -> Offer {
 		if let Some(mut metadata) = $self.offer.metadata.take() {
 			// Create the metadata for stateless verification of an InvoiceRequest.
 			if metadata.has_derivation_material() {
@@ -467,10 +441,7 @@ macro_rules! offer_builder_methods { (
 
 		Offer {
 			bytes,
-			#[cfg(not(c_bindings))]
 			contents: $self.offer,
-			#[cfg(c_bindings)]
-			contents: $self.offer.clone(),
 			id,
 		}
 	}
@@ -480,37 +451,31 @@ macro_rules! offer_builder_methods { (
 macro_rules! offer_builder_test_methods { (
 	$self: ident, $self_type: ty, $return_type: ty, $return_value: expr $(, $self_mut: tt)?
 ) => {
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn features_unchecked($($self_mut)* $self: $self_type, features: OfferFeatures) -> $return_type {
 		$self.offer.features = features;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(crate) fn clear_chains($($self_mut)* $self: $self_type) -> $return_type {
 		$self.offer.chains = None;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(crate) fn clear_paths($($self_mut)* $self: $self_type) -> $return_type {
 		$self.offer.paths = None;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(crate) fn clear_issuer_signing_pubkey($($self_mut)* $self: $self_type) -> $return_type {
 		$self.offer.issuer_signing_pubkey = None;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn experimental_foo($($self_mut)* $self: $self_type, experimental_foo: u64) -> $return_type {
 		$self.offer.experimental_foo = Some(experimental_foo);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn build_unchecked($self: $self_type) -> Offer {
 		$self.build_without_checks()
 	}
@@ -529,54 +494,6 @@ impl<'a> OfferBuilder<'a, ExplicitMetadata, secp256k1::SignOnly> {
 
 impl<'a, T: secp256k1::Signing> OfferBuilder<'a, DerivedMetadata, T> {
 	offer_derived_metadata_builder_methods!(T);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a> OfferWithExplicitMetadataBuilder<'a> {
-	offer_explicit_metadata_builder_methods!(self, &mut Self, (), ());
-	offer_builder_methods!(self, &mut Self, (), ());
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a> OfferWithExplicitMetadataBuilder<'a> {
-	offer_explicit_metadata_builder_methods!(self, &mut Self, &mut Self, self);
-	offer_builder_methods!(self, &mut Self, &mut Self, self);
-	offer_builder_test_methods!(self, &mut Self, &mut Self, self);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a> OfferWithDerivedMetadataBuilder<'a> {
-	offer_derived_metadata_builder_methods!(secp256k1::All);
-	offer_builder_methods!(self, &mut Self, (), ());
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a> OfferWithDerivedMetadataBuilder<'a> {
-	offer_derived_metadata_builder_methods!(secp256k1::All);
-	offer_builder_methods!(self, &mut Self, &mut Self, self);
-	offer_builder_test_methods!(self, &mut Self, &mut Self, self);
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<OfferBuilder<'a, DerivedMetadata, secp256k1::All>>
-	for OfferWithDerivedMetadataBuilder<'a>
-{
-	fn from(builder: OfferBuilder<'a, DerivedMetadata, secp256k1::All>) -> Self {
-		let OfferBuilder { offer, metadata_strategy, secp_ctx } = builder;
-
-		Self { offer, metadata_strategy, secp_ctx }
-	}
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<OfferWithDerivedMetadataBuilder<'a>>
-	for OfferBuilder<'a, DerivedMetadata, secp256k1::All>
-{
-	fn from(builder: OfferWithDerivedMetadataBuilder<'a>) -> Self {
-		let OfferWithDerivedMetadataBuilder { offer, metadata_strategy, secp_ctx } = builder;
-
-		Self { offer, metadata_strategy, secp_ctx }
-	}
 }
 
 /// An [`Offer`] which was fetched from a human readable name, ie through BIP 353.
@@ -800,14 +717,10 @@ macro_rules! request_invoice_derived_signing_pubkey { ($self: ident, $offer: exp
 	/// [`ExpandedKey`]: crate::ln::inbound_payment::ExpandedKey
 	pub fn request_invoice<
 		'a, 'b,
-		#[cfg(not(c_bindings))]
 		T: secp256k1::Signing
 	>(
 		&'a $self, expanded_key: &ExpandedKey, nonce: Nonce,
-		#[cfg(not(c_bindings))]
 		secp_ctx: &'b Secp256k1<T>,
-		#[cfg(c_bindings)]
-		secp_ctx: &'b Secp256k1<secp256k1::All>,
 		payment_id: PaymentId
 	) -> Result<$builder, Bolt12SemanticError> {
 		if $offer.offer_features().requires_unknown_bits() {
@@ -816,50 +729,21 @@ macro_rules! request_invoice_derived_signing_pubkey { ($self: ident, $offer: exp
 
 		let mut builder = <$builder>::deriving_signing_pubkey(&$offer, expanded_key, nonce, secp_ctx, payment_id);
 		if let Some(hrn) = $hrn {
-			#[cfg(c_bindings)]
-			{
-				builder.sourced_from_human_readable_name(hrn);
-			}
-			#[cfg(not(c_bindings))]
-			{
-				builder = builder.sourced_from_human_readable_name(hrn);
-			}
+			builder = builder.sourced_from_human_readable_name(hrn);
 		}
 		Ok(builder)
 	}
 } }
 
-#[cfg(not(c_bindings))]
 impl Offer {
 	request_invoice_derived_signing_pubkey!(self, self, InvoiceRequestBuilder<'a, 'b, T>, None);
 }
 
-#[cfg(not(c_bindings))]
 impl OfferFromHrn {
 	request_invoice_derived_signing_pubkey!(
 		self,
 		self.offer,
 		InvoiceRequestBuilder<'a, 'b, T>,
-		Some(self.hrn)
-	);
-}
-
-#[cfg(c_bindings)]
-impl Offer {
-	request_invoice_derived_signing_pubkey!(
-		self,
-		self,
-		InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b>,
-		None
-	);
-}
-
-#[cfg(c_bindings)]
-impl OfferFromHrn {
-	request_invoice_derived_signing_pubkey!(
-		self,
-		self.offer,
-		InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b>,
 		Some(self.hrn)
 	);
 }
@@ -1406,10 +1290,7 @@ impl core::fmt::Display for CurrencyCodeError {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(not(c_bindings))]
 	use super::OfferBuilder;
-	#[cfg(c_bindings)]
-	use super::OfferWithExplicitMetadataBuilder as OfferBuilder;
 	use super::{
 		Amount, ExperimentalOfferTlvStreamRef, Offer, OfferTlvStreamRef, Quantity,
 		EXPERIMENTAL_OFFER_TYPES, OFFER_TYPES,
@@ -1542,8 +1423,6 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let payment_id = PaymentId([1; 32]);
 
-		#[cfg(c_bindings)]
-		use super::OfferWithDerivedMetadataBuilder as OfferBuilder;
 		let offer = OfferBuilder::deriving_signing_pubkey(node_id, &expanded_key, nonce, &secp_ctx)
 			.amount_msats(1000)
 			.experimental_foo(42)
@@ -1622,8 +1501,6 @@ mod tests {
 			],
 		);
 
-		#[cfg(c_bindings)]
-		use super::OfferWithDerivedMetadataBuilder as OfferBuilder;
 		let offer = OfferBuilder::deriving_signing_pubkey(node_id, &expanded_key, nonce, &secp_ctx)
 			.amount_msats(1000)
 			.path(blinded_path)
@@ -1717,12 +1594,7 @@ mod tests {
 		assert_eq!(tlv_stream.0.amount, Some(1000));
 		assert_eq!(tlv_stream.0.currency, None);
 
-		#[cfg(not(c_bindings))]
 		let builder = OfferBuilder::new(pubkey(42)).amount(currency_amount.clone());
-		#[cfg(c_bindings)]
-		let mut builder = OfferBuilder::new(pubkey(42));
-		#[cfg(c_bindings)]
-		builder.amount(currency_amount.clone());
 		let tlv_stream = builder.offer.as_tlv_stream();
 		assert_eq!(builder.offer.amount, Some(currency_amount.clone()));
 		assert_eq!(tlv_stream.0.amount, Some(10));

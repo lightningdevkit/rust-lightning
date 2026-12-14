@@ -108,6 +108,7 @@ struct InvoiceContents {
 ///
 /// [`Offer`]: crate::offers::offer::Offer
 // TODO: add module-level docs and link here
+#[derive(Clone)]
 pub struct StaticInvoiceBuilder<'a> {
 	offer_bytes: &'a Vec<u8>,
 	invoice: InvoiceContents,

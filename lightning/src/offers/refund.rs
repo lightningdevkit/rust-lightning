@@ -115,12 +115,7 @@ use core::str::FromStr;
 use core::time::Duration;
 use types::string::UntrustedString;
 
-#[cfg(not(c_bindings))]
 use crate::offers::invoice::{DerivedSigningPubkey, ExplicitSigningPubkey, InvoiceBuilder};
-#[cfg(c_bindings)]
-use crate::offers::invoice::{
-	InvoiceWithDerivedSigningPubkeyBuilder, InvoiceWithExplicitSigningPubkeyBuilder,
-};
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -136,21 +131,10 @@ pub(super) const IV_BYTES_WITHOUT_METADATA: &[u8; IV_LEN] = b"LDK Refund v2~~~";
 /// See [module-level documentation] for usage.
 ///
 /// [module-level documentation]: self
+#[derive(Clone)]
 pub struct RefundBuilder<'a, T: secp256k1::Signing> {
 	refund: RefundContents,
 	secp_ctx: Option<&'a Secp256k1<T>>,
-}
-
-/// Builds a [`Refund`] for the "offer for money" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-#[derive(Clone)]
-pub struct RefundMaybeWithDerivedMetadataBuilder<'a> {
-	refund: RefundContents,
-	secp_ctx: Option<&'a Secp256k1<secp256k1::All>>,
 }
 
 macro_rules! refund_explicit_metadata_builder_methods {
@@ -317,7 +301,7 @@ macro_rules! refund_builder_methods { (
 	}
 
 	/// Builds a [`Refund`] after checking for valid semantics.
-	pub fn build($($self_mut)* $self: $self_type) -> Result<Refund, Bolt12SemanticError> {
+	pub fn build(mut $self) -> Result<Refund, Bolt12SemanticError> {
 		if $self.refund.chain() == $self.refund.implied_chain() {
 			$self.refund.chain = None;
 		}
@@ -357,10 +341,7 @@ macro_rules! refund_builder_methods { (
 
 		Ok(Refund {
 			bytes,
-			#[cfg(not(c_bindings))]
 			contents: $self.refund,
-			#[cfg(c_bindings)]
-			contents: $self.refund.clone(),
 		})
 	}
 } }
@@ -369,25 +350,21 @@ macro_rules! refund_builder_methods { (
 macro_rules! refund_builder_test_methods { (
 	$self: ident, $self_type: ty, $return_type: ty, $return_value: expr $(, $self_mut: tt)?
 ) => {
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(crate) fn clear_paths($($self_mut)* $self: $self_type) -> $return_type {
 		$self.refund.paths = None;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn features_unchecked($($self_mut)* $self: $self_type, features: InvoiceRequestFeatures) -> $return_type {
 		$self.refund.features = features;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn experimental_foo($($self_mut)* $self: $self_type, experimental_foo: u64) -> $return_type {
 		$self.refund.experimental_foo = Some(experimental_foo);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn experimental_bar($($self_mut)* $self: $self_type, experimental_bar: u64) -> $return_type {
 		$self.refund.experimental_bar = Some(experimental_bar);
 		$return_value
@@ -403,37 +380,6 @@ impl<'a, T: secp256k1::Signing> RefundBuilder<'a, T> {
 
 	#[cfg(test)]
 	refund_builder_test_methods!(self, Self, Self, self, mut);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a> RefundMaybeWithDerivedMetadataBuilder<'a> {
-	refund_explicit_metadata_builder_methods!();
-	refund_builder_methods!(self, &mut Self, (), (), secp256k1::All);
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a> RefundMaybeWithDerivedMetadataBuilder<'a> {
-	refund_explicit_metadata_builder_methods!();
-	refund_builder_methods!(self, &mut Self, &mut Self, self, secp256k1::All);
-	refund_builder_test_methods!(self, &mut Self, &mut Self, self);
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<RefundBuilder<'a, secp256k1::All>> for RefundMaybeWithDerivedMetadataBuilder<'a> {
-	fn from(builder: RefundBuilder<'a, secp256k1::All>) -> Self {
-		let RefundBuilder { refund, secp_ctx } = builder;
-
-		Self { refund, secp_ctx }
-	}
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<RefundMaybeWithDerivedMetadataBuilder<'a>> for RefundBuilder<'a, secp256k1::All> {
-	fn from(builder: RefundMaybeWithDerivedMetadataBuilder<'a>) -> Self {
-		let RefundMaybeWithDerivedMetadataBuilder { refund, secp_ctx } = builder;
-
-		Self { refund, secp_ctx }
-	}
 }
 
 /// A `Refund` is a request to send an [`Bolt12Invoice`] without a preceding [`Offer`].
@@ -672,16 +618,9 @@ macro_rules! respond_with_derived_signing_pubkey_methods { ($self: ident, $build
 	}
 } }
 
-#[cfg(not(c_bindings))]
 impl Refund {
 	respond_with_explicit_signing_pubkey_methods!(self, InvoiceBuilder<'_, ExplicitSigningPubkey>);
 	respond_with_derived_signing_pubkey_methods!(self, InvoiceBuilder<'_, DerivedSigningPubkey>);
-}
-
-#[cfg(c_bindings)]
-impl Refund {
-	respond_with_explicit_signing_pubkey_methods!(self, InvoiceWithExplicitSigningPubkeyBuilder);
-	respond_with_derived_signing_pubkey_methods!(self, InvoiceWithDerivedSigningPubkeyBuilder);
 }
 
 #[cfg(test)]
@@ -1034,10 +973,7 @@ impl core::fmt::Display for Refund {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(not(c_bindings))]
 	use super::RefundBuilder;
-	#[cfg(c_bindings)]
-	use super::RefundMaybeWithDerivedMetadataBuilder as RefundBuilder;
 	use super::{Refund, RefundTlvStreamRef};
 
 	use bitcoin::constants::ChainHash;

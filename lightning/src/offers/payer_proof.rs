@@ -988,10 +988,7 @@ mod tests {
 	use crate::ln::channelmanager::PaymentId;
 	use crate::ln::inbound_payment::ExpandedKey;
 	use crate::offers::nonce::Nonce;
-	#[cfg(not(c_bindings))]
 	use crate::offers::refund::RefundBuilder;
-	#[cfg(c_bindings)]
-	use crate::offers::refund::RefundMaybeWithDerivedMetadataBuilder as RefundBuilder;
 	use crate::offers::selective_disclosure::compute_selective_disclosure;
 	use crate::offers::test_utils::*;
 	use crate::util::ser::Readable;
