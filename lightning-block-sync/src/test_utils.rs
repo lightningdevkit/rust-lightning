@@ -8,8 +8,8 @@ use bitcoin::constants::genesis_block;
 use bitcoin::hash_types::{BlockHash, TxMerkleNode};
 use bitcoin::locktime::absolute::LockTime;
 use bitcoin::network::Network;
-use bitcoin::transaction;
-use bitcoin::Transaction;
+use bitcoin::transaction::{self, TxIn};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, Witness};
 
 use lightning::chain;
 use lightning::chain::BlockLocator;
@@ -48,10 +48,17 @@ impl Blockchain {
 			// and we would fail when we later checked, as of bitcoin crate 0.28.0.
 			// Note that elsewhere in tests we assume that the merkle root of an empty block is all zeros,
 			// but that's OK because those tests don't trigger the check.
+			// The coinbase must look like an actual coinbase (i.e., have a single null-prevout input),
+			// otherwise blocks without witness data fail BlockData validation's witness commitment check.
 			let coinbase = Transaction {
 				version: transaction::Version(0),
 				lock_time: LockTime::ZERO,
-				input: vec![],
+				input: vec![TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: ScriptBuf::new(),
+					sequence: Sequence::MAX,
+					witness: Witness::new(),
+				}],
 				output: vec![],
 			};
 			let merkle_root = TxMerkleNode::from_raw_hash(coinbase.compute_txid().to_raw_hash());
