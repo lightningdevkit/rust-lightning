@@ -363,6 +363,9 @@ mod sealed {
 /// over the forwarding mechanism.
 ///
 /// This trait is sealed and is not intended for implementation outside of this crate.
+///
+/// This is not exported to bindings users as it only bounds the type parameter of [`ForwardNode`],
+/// and cannot be implemented outside of this crate.
 pub trait ForwardTlvsInfo: Writeable + Clone + sealed::ForwardTlvsInfo {
 	/// The payment relay parameters for this hop.
 	fn payment_relay(&self) -> &PaymentRelay;

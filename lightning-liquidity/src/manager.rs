@@ -265,6 +265,9 @@ where
 /// [`Event::HTLCHandlingFailed`]: lightning::events::Event::HTLCHandlingFailed
 /// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 /// [`Event::ChannelClosed`]: lightning::events::Event::ChannelClosed
+///
+/// This is not exported to bindings users as async is only supported in Rust, see
+/// [`LiquidityManagerSync`] instead.
 pub struct LiquidityManager<
 	ES: EntropySource + Clone,
 	NS: NodeSigner + Clone,
@@ -1030,6 +1033,9 @@ where
 	/// Returns a reference to the LSPS0 server-side handler.
 	///
 	/// Wraps [`LiquidityManager::lsps0_service_handler`].
+	///
+	/// This is not exported to bindings users as lifetimes are not expressible in most languages
+	/// and [`LSPS0ServiceHandler`] cannot be cloned.
 	pub fn lsps0_service_handler(&self) -> Option<&LSPS0ServiceHandler> {
 		self.inner.lsps0_service_handler()
 	}

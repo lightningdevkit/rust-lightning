@@ -812,6 +812,9 @@ macro_rules! get_or_insert_peer_state_entry {
 }
 
 /// The main object allowing to send and receive bLIP-52 / LSPS2 messages.
+///
+/// This is not exported to bindings users as async is only supported in Rust, see
+/// [`LSPS2ServiceHandlerSync`] instead.
 pub struct LSPS2ServiceHandler<CM: Deref, K: KVStore + Clone, T: BroadcasterInterface>
 where
 	CM::Target: AChannelManager,

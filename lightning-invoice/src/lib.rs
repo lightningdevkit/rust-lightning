@@ -94,7 +94,11 @@ pub enum Bolt11ParseError {
 		/// This is not exported to bindings users as the details don't matter much
 		CheckedHrpstringError,
 	),
-	ParseAmountError(ParseIntError),
+	ParseAmountError(
+		/// This is not exported to bindings users as the standard library's error types are not
+		/// currently mapped.
+		ParseIntError,
+	),
 	MalformedSignature(bitcoin::secp256k1::Error),
 	BadPrefix,
 	UnknownCurrency,
@@ -102,7 +106,11 @@ pub enum Bolt11ParseError {
 	MalformedHRP,
 	TooShortDataPart,
 	UnexpectedEndOfTaggedFields,
-	DescriptionDecodeError(string::FromUtf8Error),
+	DescriptionDecodeError(
+		/// This is not exported to bindings users as the standard library's error types are not
+		/// currently mapped.
+		string::FromUtf8Error,
+	),
 	PaddingError,
 	IntegerOverflowError,
 	InvalidSegWitProgramLength,
@@ -306,9 +314,6 @@ impl Display for Bolt11InvoiceDescription {
 
 /// Represents the description of an invoice which has to be either a directly included string or
 /// a hash of a description provided out of band.
-///
-/// This is not exported to bindings users as we don't have a good way to map the reference lifetimes making this
-/// practically impossible to use safely in languages like C.
 #[derive(Eq, PartialEq, Debug, Clone, Copy, Ord, PartialOrd)]
 pub enum Bolt11InvoiceDescriptionRef<'f> {
 	/// Reference to the directly supplied description in the invoice
@@ -365,8 +370,6 @@ pub struct RawBolt11Invoice {
 }
 
 /// Data of the [`RawBolt11Invoice`] that is encoded in the human readable part.
-///
-/// This is not exported to bindings users as we don't yet support `Option<Enum>`
 #[derive(Eq, PartialEq, Debug, Clone, Hash, Ord, PartialOrd)]
 pub struct RawHrp {
 	/// The currency deferred from the 3rd and 4th character of the bech32 transaction
@@ -381,6 +384,8 @@ pub struct RawHrp {
 
 impl RawHrp {
 	/// Convert to bech32::Hrp
+	///
+	/// This is not exported to bindings users as the `bech32` types are not currently mapped.
 	pub fn to_hrp(&self) -> bech32::Hrp {
 		let hrp_str = self.to_string();
 		let s = core::str::from_utf8(&hrp_str.as_bytes()).expect("HRP bytes should be ASCII");
@@ -435,9 +440,6 @@ impl SiPrefix {
 
 	/// Returns all enum variants of `SiPrefix` sorted in descending order of their associated
 	/// multiplier.
-	///
-	/// This is not exported to bindings users as we don't yet support a slice of enums, and also because this function
-	/// isn't the most critical to expose.
 	pub fn values_desc() -> &'static [SiPrefix] {
 		use crate::SiPrefix::*;
 		static VALUES: [SiPrefix; 4] = [Milli, Micro, Nano, Pico];
@@ -491,13 +493,13 @@ impl From<Currency> for Network {
 }
 
 /// Tagged field which may have an unknown tag
-///
-/// This is not exported to bindings users as we don't currently support TaggedField
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub enum RawTaggedField {
 	/// Parsed tagged field with known tag
 	KnownSemantics(TaggedField),
 	/// tagged field which was not parsed due to an unknown tag or undefined field semantics
+	///
+	/// This is not exported to bindings users as the `bech32` types are not currently mapped.
 	UnknownSemantics(Vec<Fe32>),
 }
 
@@ -530,9 +532,6 @@ impl Ord for RawTaggedField {
 /// Tagged field with known tag
 ///
 /// For descriptions of the enum values please refer to the enclosed type's docs.
-///
-/// This is not exported to bindings users as we don't yet support enum variants with the same name the struct contained
-/// in the variant.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TaggedField {
@@ -551,10 +550,7 @@ pub enum TaggedField {
 
 /// SHA-256 hash
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Sha256(
-	/// This is not exported to bindings users as the native hash types are not currently mapped
-	pub sha256::Hash,
-);
+pub struct Sha256(pub sha256::Hash);
 
 impl Sha256 {
 	/// Constructs a new [`Sha256`] from the given bytes, which are assumed to be the output of a
@@ -1231,7 +1227,6 @@ impl RawBolt11Invoice {
 		find_extract!(self.known_tagged_fields(), TaggedField::Features(ref x), x)
 	}
 
-	/// This is not exported to bindings users as we don't support Vec<&NonOpaqueType>
 	pub fn fallbacks(&self) -> Vec<&Fallback> {
 		find_all_extract!(self.known_tagged_fields(), TaggedField::Fallback(ref x), x).collect()
 	}
@@ -1255,12 +1250,16 @@ impl RawBolt11Invoice {
 
 	/// Convert to HRP prefix and Fe32 encoded data part.
 	/// Can be used to transmit unsigned invoices for remote signing.
+	///
+	/// This is not exported to bindings users as the `bech32` types are not currently mapped.
 	pub fn to_raw(&self) -> (String, Vec<Fe32>) {
 		(self.hrp.to_string(), self.data.fe_iter().collect())
 	}
 
 	/// Convert from HRP prefix and Fe32 encoded data part.
 	/// Can be used to receive unsigned invoices for remote signing.
+	///
+	/// This is not exported to bindings users as the `bech32` types are not currently mapped.
 	pub fn from_raw(hrp: &str, data: &[Fe32]) -> Result<Self, Bolt11ParseError> {
 		let encoded_len = signed_invoice_encoded_len(hrp.len(), data.len());
 		if encoded_len > MAX_LENGTH {
@@ -1522,8 +1521,6 @@ impl Bolt11Invoice {
 	}
 
 	/// Return the description or a hash of it for longer ones
-	///
-	/// This is not exported to bindings users because we don't yet export Bolt11InvoiceDescription
 	pub fn description(&self) -> Bolt11InvoiceDescriptionRef<'_> {
 		if let Some(direct) = self.signed_invoice.description() {
 			return Bolt11InvoiceDescriptionRef::Direct(direct);
@@ -1634,8 +1631,6 @@ impl Bolt11Invoice {
 	}
 
 	/// Returns a list of all fallback addresses
-	///
-	/// This is not exported to bindings users as we don't support Vec<&NonOpaqueType>
 	pub fn fallbacks(&self) -> Vec<&Fallback> {
 		self.signed_invoice.fallbacks()
 	}
@@ -1686,8 +1681,6 @@ impl Bolt11Invoice {
 	///
 	/// **Caution**: On Testnet4, this method will return [`Network::Testnet`]` rather than
 	/// [`Network::Testnet4`].
-	///
-	/// This is not exported to bindings users, see [`Self::currency`] instead.
 	pub fn network(&self) -> Network {
 		self.signed_invoice.currency().into()
 	}
@@ -1724,6 +1717,8 @@ impl From<TaggedField> for RawTaggedField {
 
 impl TaggedField {
 	/// Numeric representation of the field's tag
+	///
+	/// This is not exported to bindings users as the `bech32` types are not currently mapped.
 	pub fn tag(&self) -> Fe32 {
 		let tag = match *self {
 			TaggedField::PaymentHash(_) => constants::TAG_PAYMENT_HASH,

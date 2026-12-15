@@ -164,8 +164,6 @@ impl Readable for OfferId {
 ///
 /// See [module-level documentation] for usage.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
-///
 /// [module-level documentation]: self
 pub struct OfferBuilder<'a, M: MetadataStrategy, T: secp256k1::Signing> {
 	offer: OfferContents,
@@ -201,17 +199,20 @@ pub struct OfferWithDerivedMetadataBuilder<'a> {
 
 /// Indicates how [`Offer::metadata`] may be set.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 pub trait MetadataStrategy {}
 
 /// [`Offer::metadata`] may be explicitly set or left empty.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 pub struct ExplicitMetadata {}
 
 /// [`Offer::metadata`] will be derived.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 pub struct DerivedMetadata {}
 
 impl MetadataStrategy for ExplicitMetadata {}

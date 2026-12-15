@@ -489,6 +489,8 @@ impl<T: Router + ?Sized, R: Deref<Target = T>> Router for R {
 /// [`find_route`].
 ///
 /// [`ScoreLookUp`]: crate::routing::scoring::ScoreLookUp
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages.
 pub struct ScorerAccountingForInFlightHtlcs<'a, S: Deref>
 where
 	S::Target: ScoreLookUp,
@@ -1453,8 +1455,6 @@ impl PaymentParameters {
 
 	/// Includes the payee's features. Errors if the parameters were not initialized with
 	/// [`PaymentParameters::from_bolt12_invoice`].
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	#[rustfmt::skip]
 	pub fn with_bolt12_features(self, features: Bolt12InvoiceFeatures) -> Result<Self, ()> {
 		match self.payee {
@@ -1466,8 +1466,6 @@ impl PaymentParameters {
 
 	/// Includes the payee's features. Errors if the parameters were initialized with
 	/// [`PaymentParameters::from_bolt12_invoice`].
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	#[rustfmt::skip]
 	pub fn with_bolt11_features(self, features: Bolt11InvoiceFeatures) -> Result<Self, ()> {
 		match self.payee {
@@ -1483,8 +1481,6 @@ impl PaymentParameters {
 
 	/// Includes hints for routing to the payee. Errors if the parameters were initialized with
 	/// [`PaymentParameters::from_bolt12_invoice`].
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	#[rustfmt::skip]
 	pub fn with_route_hints(self, route_hints: Vec<RouteHint>) -> Result<Self, ()> {
 		match self.payee {
@@ -1499,30 +1495,22 @@ impl PaymentParameters {
 	}
 
 	/// Includes a payment expiration in seconds relative to the UNIX epoch.
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_expiry_time(self, expiry_time: u64) -> Self {
 		Self { expiry_time: Some(expiry_time), ..self }
 	}
 
 	/// Includes a limit for the total CLTV expiry delta which is considered during routing
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_total_cltv_expiry_delta(self, max_total_cltv_expiry_delta: u32) -> Self {
 		Self { max_total_cltv_expiry_delta, ..self }
 	}
 
 	/// Includes a limit for the maximum number of payment paths that may be used.
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_path_count(self, max_path_count: u8) -> Self {
 		Self { max_path_count, ..self }
 	}
 
 	/// Includes a limit for the maximum share of a channel's total capacity that can be sent over, as
 	/// a power of 1/2. See [`PaymentParameters::max_channel_saturation_power_of_half`].
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_channel_saturation_power_of_half(
 		self, max_channel_saturation_power_of_half: u8,
 	) -> Self {
@@ -1590,30 +1578,22 @@ impl_ser_tlv_based!(RouteParametersConfig, {
 
 impl RouteParametersConfig {
 	/// Set the maximum total fees, in millisatoshi, that may accrue during route finding.
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_total_routing_fee_msat(self, fee_msat: u64) -> Self {
 		Self { max_total_routing_fee_msat: Some(fee_msat), ..self }
 	}
 
 	/// Includes a limit for the total CLTV expiry delta which is considered during routing
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_total_cltv_expiry_delta(self, max_total_cltv_expiry_delta: u32) -> Self {
 		Self { max_total_cltv_expiry_delta, ..self }
 	}
 
 	/// Includes a limit for the maximum number of payment paths that may be used.
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_path_count(self, max_path_count: u8) -> Self {
 		Self { max_path_count, ..self }
 	}
 
 	/// Includes a limit for the maximum share of a channel's total capacity that can be sent over, as
 	/// a power of 1/2. See [`PaymentParameters::max_channel_saturation_power_of_half`].
-	///
-	/// This is not exported to bindings users since bindings don't support move semantics
 	pub fn with_max_channel_saturation_power_of_half(
 		self, max_channel_saturation_power_of_half: u8,
 	) -> Self {
@@ -1832,6 +1812,9 @@ impl cmp::PartialOrd for RouteGraphNode {
 const _GRAPH_NODE_32: () = assert!(core::mem::size_of::<RouteGraphNode>() == 32);
 
 /// A [`CandidateRouteHop::FirstHop`] entry.
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages, see
+/// the methods of [`CandidateRouteHop`] instead.
 #[derive(Clone, Debug)]
 pub struct FirstHopCandidate<'a> {
 	/// Channel details of the first hop
@@ -1864,6 +1847,9 @@ pub struct FirstHopCandidate<'a> {
 }
 
 /// A [`CandidateRouteHop::PublicHop`] entry.
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages, see
+/// the methods of [`CandidateRouteHop`] instead.
 #[derive(Clone, Debug)]
 pub struct PublicHopCandidate<'a> {
 	/// Information about the channel, including potentially its capacity and
@@ -1877,6 +1863,9 @@ pub struct PublicHopCandidate<'a> {
 }
 
 /// A [`CandidateRouteHop::PrivateHop`] entry.
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages, see
+/// the methods of [`CandidateRouteHop`] instead.
 #[derive(Clone, Debug)]
 pub struct PrivateHopCandidate<'a> {
 	/// Information about the private hop communicated via BOLT 11.
@@ -1904,6 +1893,9 @@ pub struct PrivateHopCandidate<'a> {
 }
 
 /// A [`CandidateRouteHop::Blinded`] entry.
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages, see
+/// the methods of [`CandidateRouteHop`] instead.
 #[derive(Clone, Debug)]
 pub struct BlindedPathCandidate<'a> {
 	/// The node id of the introduction node, resolved from either the [`NetworkGraph`] or first
@@ -1931,6 +1923,9 @@ pub struct BlindedPathCandidate<'a> {
 }
 
 /// A [`CandidateRouteHop::OneHopBlinded`] entry.
+///
+/// This is not exported to bindings users as lifetimes are not expressible in most languages, see
+/// the methods of [`CandidateRouteHop`] instead.
 #[derive(Clone, Debug)]
 pub struct OneHopBlindedPathCandidate<'a> {
 	/// The node id of the introduction node, resolved from either the [`NetworkGraph`] or first

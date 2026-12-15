@@ -245,7 +245,10 @@ impl Readable for LSPSRequestId {
 /// An object representing datetimes as described in bLIP-50 / LSPS0.
 #[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct LSPSDateTime(pub chrono::DateTime<chrono::Utc>);
+pub struct LSPSDateTime(
+	/// This is not exported to bindings users as the `chrono` types are not currently mapped.
+	pub chrono::DateTime<chrono::Utc>,
+);
 
 impl LSPSDateTime {
 	/// Returns the LSPSDateTime as RFC3339 formatted string.

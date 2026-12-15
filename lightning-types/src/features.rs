@@ -1024,8 +1024,6 @@ impl<T: sealed::Context> Features<T> {
 
 	/// Create a Features given a set of flags, in little-endian. This is in reverse byte order from
 	/// most on-the-wire encodings.
-	///
-	/// This is not exported to bindings users as we don't support export across multiple T
 	pub fn from_le_bytes(flags: Vec<u8>) -> Features<T> {
 		Features { flags: FeatureFlags::from(flags), mark: PhantomData }
 	}
@@ -1038,8 +1036,6 @@ impl<T: sealed::Context> Features<T> {
 
 	/// Create a [`Features`] given a set of flags, in big-endian. This is in byte order from
 	/// most on-the-wire encodings.
-	///
-	/// This is not exported to bindings users as we don't support export across multiple T
 	pub fn from_be_bytes(mut flags: Vec<u8>) -> Features<T> {
 		flags.reverse(); // Swap to little-endian
 		Self { flags: FeatureFlags::from(flags), mark: PhantomData }

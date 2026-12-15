@@ -1858,8 +1858,6 @@ impl CommitmentTransaction {
 	}
 
 	/// Use non-zero fee anchors
-	///
-	/// This is not exported to bindings users due to move, and also not likely to be useful for binding users
 	pub fn with_non_zero_fee_anchors(mut self) -> Self {
 		self.channel_type_features.set_anchors_nonzero_fee_htlc_tx_required();
 		self
@@ -2182,9 +2180,6 @@ impl CommitmentTransaction {
 	/// The non-dust HTLCs (direction, amt, height expiration, hash, transaction output index)
 	/// which were included in this commitment transaction in output order.
 	/// The transaction index is always populated.
-	///
-	/// This is not exported to bindings users as we cannot currently convert Vec references to/from C, though we should
-	/// expose a less effecient version which creates a Vec of references in the future.
 	pub fn nondust_htlcs(&self) -> &Vec<HTLCOutputInCommitment> {
 		&self.nondust_htlcs
 	}

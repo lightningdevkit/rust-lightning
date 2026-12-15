@@ -107,7 +107,6 @@ struct InvoiceContents {
 /// Builds a [`StaticInvoice`] from an [`Offer`].
 ///
 /// [`Offer`]: crate::offers::offer::Offer
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
 // TODO: add module-level docs and link here
 pub struct StaticInvoiceBuilder<'a> {
 	offer_bytes: &'a Vec<u8>,

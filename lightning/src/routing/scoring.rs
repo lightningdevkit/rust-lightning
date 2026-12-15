@@ -1934,6 +1934,9 @@ impl<G: Deref<Target = NetworkGraph<L>> + Clone, L: Logger + Clone> CombinedScor
 impl<G: Deref<Target = NetworkGraph<L>>, L: Logger> CombinedScorer<G, L> {
 	/// Returns a reference to the merged [`ProbabilisticScorer`] used for routing decisions,
 	/// which combines locally acquired data with any externally supplied scores.
+	///
+	/// This is not exported to bindings users as lifetimes are not expressible in most languages
+	/// and [`ProbabilisticScorer`] cannot be cloned.
 	pub fn scorer(&self) -> &ProbabilisticScorer<G, L> {
 		&self.scorer
 	}
@@ -1941,6 +1944,9 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger> CombinedScorer<G, L> {
 	/// Returns a reference to the [`ProbabilisticScorer`] tracking only locally acquired data
 	/// (i.e. excluding any externally supplied scores merged via [`Self::merge`] or
 	/// [`Self::set_scores`]).
+	///
+	/// This is not exported to bindings users as lifetimes are not expressible in most languages
+	/// and [`ProbabilisticScorer`] cannot be cloned.
 	pub fn local_only_scorer(&self) -> &ProbabilisticScorer<G, L> {
 		&self.local_only_scorer
 	}

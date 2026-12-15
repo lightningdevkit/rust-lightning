@@ -261,6 +261,9 @@ impl Sleeper {
 		Self { notifiers: vec![Arc::clone(&future.state)] }
 	}
 	/// Constructs an iterator of futures, allowing blocking on all at once.
+	///
+	/// This is not exported to bindings users as iterators are not supported in the bindings, see
+	/// [`Self::new`] instead.
 	pub fn from_futures<I: IntoIterator<Item = Future>>(futures: I) -> Self {
 		Self { notifiers: futures.into_iter().map(|f| Arc::clone(&f.state)).collect() }
 	}

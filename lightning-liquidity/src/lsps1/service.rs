@@ -66,6 +66,9 @@ pub struct LSPS1ServiceConfig {
 const MAX_TOTAL_PEERS: usize = 100000;
 
 /// The main object allowing to send and receive bLIP-51 / LSPS1 messages.
+///
+/// This is not exported to bindings users as async is only supported in Rust, see
+/// [`LSPS1ServiceHandlerSync`] instead.
 pub struct LSPS1ServiceHandler<
 	ES: EntropySource,
 	CM: Deref + Clone,
