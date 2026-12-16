@@ -803,12 +803,10 @@ pub(super) fn construct_trampoline_onion_packet(
 	payloads: Vec<msgs::OutboundTrampolinePayload>, onion_keys: Vec<OnionKeys>,
 	prng_seed: [u8; 32], associated_data: &PaymentHash, length: Option<u16>,
 ) -> Result<msgs::TrampolineOnionPacket, ()> {
+	// Payload sizes depend on the recipient's blinded path, which callers may supply via a
+	// custom `Router` or `send_payment_with_route` without any prior size check, so an
+	// oversized route is simply invalid rather than a bug in LDK.
 	let minimum_packet_length = payloads.iter().map(|p| p.serialized_length() + 32).sum();
-
-	debug_assert!(
-		minimum_packet_length < ONION_DATA_LEN,
-		"Trampoline onion packet must be smaller than outer onion"
-	);
 	if minimum_packet_length >= ONION_DATA_LEN {
 		return Err(());
 	}
