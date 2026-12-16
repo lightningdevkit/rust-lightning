@@ -20,6 +20,7 @@ use lightning_0_3::types::payment::PaymentPreimage as PaymentPreimage_0_3;
 use lightning_0_3::util::ser::Writeable as _;
 
 use lightning_0_2::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW as FEERATE_FLOOR_0_2;
+use lightning_0_2::chain::channelmonitor::MonitorEvent as MonitorEvent_0_2;
 use lightning_0_2::chain::ChannelMonitorUpdateStatus as ChannelMonitorUpdateStatus_0_2;
 use lightning_0_2::commitment_signed_dance as commitment_signed_dance_0_2;
 use lightning_0_2::events::bump_transaction::sync::WalletSourceSync as WalletSourceSync_0_2;
@@ -56,7 +57,9 @@ use lightning_0_1::util::ser::Writeable as _;
 
 use lightning::blinded_path::message::NextMessageHop;
 use lightning::chain::chaininterface::FEERATE_FLOOR_SATS_PER_KW;
-use lightning::chain::channelmonitor::{ANTI_REORG_DELAY, HTLC_FAIL_BACK_BUFFER};
+use lightning::chain::channelmonitor::{
+	HTLCUpdate, MonitorEvent, ANTI_REORG_DELAY, HTLC_FAIL_BACK_BUFFER,
+};
 use lightning::events::{
 	ClosureReason, Event, EventsProvider, HTLCHandlingFailureType, NegotiationFailureReason,
 	ReplayEvent,
@@ -2027,4 +2030,27 @@ fn upgrade_with_claim_of_spent_htlc_output() {
 	let events = nodes[0].chain_monitor.chain_monitor.get_and_clear_pending_events();
 	assert!(events.is_empty(), "{events:?}");
 	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+}
+
+#[test]
+fn htlc_claim_monitor_event_ser_compat_with_0_2() {
+	// Prior to 0.4, the only field in `MonitorEvent::HTLCEvent`s that differed between the claim and
+	// fail case was an `Option<PaymentPreimage>`. Since then, we've added more metadata to both
+	// cases in the form of an `OutboundHTLCResolution` enum. Here we check that prior versions can
+	// still read `HTLCEvent`s from 0.4, and vice versa.
+	let claimed = HTLCUpdate::dummy(Some(PaymentPreimage([2; 32])));
+	let timed_out = HTLCUpdate::dummy(None);
+	for update in [claimed, timed_out] {
+		let event = MonitorEvent::HTLCEvent(update);
+		let encoded = event.encode();
+
+		let mut reader = Cursor::new(&encoded);
+		let event_0_2 =
+			<MonitorEvent_0_2 as MaybeReadable_0_2>::read(&mut reader).unwrap().unwrap();
+
+		let encoded_0_2 = lightning_0_2::util::ser::Writeable::encode(&event_0_2);
+		let mut reader = Cursor::new(&encoded_0_2);
+		let decoded = <MonitorEvent as MaybeReadable>::read(&mut reader).unwrap().unwrap();
+		assert_eq!(decoded, event);
+	}
 }

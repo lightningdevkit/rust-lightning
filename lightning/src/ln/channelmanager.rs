@@ -45,8 +45,8 @@ use crate::chain::chaininterface::{
 use crate::chain::chainmonitor::MonitorEventSource;
 use crate::chain::channelmonitor::{
 	htlc_monitor_event_id, ChannelMonitor, ChannelMonitorUpdate, ChannelMonitorUpdateStep,
-	MonitorEvent, WithChannelMonitor, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER, HTLC_FAIL_BACK_BUFFER,
-	LATENCY_GRACE_PERIOD_BLOCKS, MAX_BLOCKS_FOR_CONF,
+	MonitorEvent, OutboundHTLCResolution, WithChannelMonitor, ANTI_REORG_DELAY, CLTV_CLAIM_BUFFER,
+	HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS, MAX_BLOCKS_FOR_CONF,
 };
 use crate::chain::transaction::{OutPoint, TransactionData};
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Watch};
@@ -1087,10 +1087,22 @@ impl Hash for HTLCSource {
 	}
 }
 impl HTLCSource {
-	#[cfg(any(test, all(ldk_test_vectors, feature = "grind_signatures")))]
+	#[cfg(any(test, feature = "_test_utils", all(ldk_test_vectors, feature = "grind_signatures")))]
 	pub fn dummy() -> Self {
+		use crate::routing::router::RouteHop;
+		// `HTLCSource`'s deserialization rejects `Path`s with no hops, so include one to allow
+		// dummy sources to survive serialization round trips.
+		let hop = RouteHop {
+			pubkey: PublicKey::from_slice(&[2; 33]).unwrap(),
+			node_features: NodeFeatures::empty(),
+			short_channel_id: 0,
+			channel_features: ChannelFeatures::empty(),
+			fee_msat: 0,
+			cltv_expiry_delta: 0,
+			maybe_announced_channel: true,
+		};
 		HTLCSource::OutboundRoute {
-			path: Path { hops: Vec::new(), blinded_tail: None },
+			path: Path { hops: vec![hop], blinded_tail: None },
 			session_priv: SecretKey::from_slice(&[1; 32]).unwrap(),
 			first_hop_htlc_msat: 0,
 			payment_id: PaymentId([2; 32]),
@@ -1805,6 +1817,12 @@ pub(crate) enum EventCompletionAction {
 	/// fully-resolved in the [`ChannelMonitor`], which we do via this action.
 	/// Note that this action will be dropped on downgrade to LDK prior to 0.2!
 	ReleasePaymentCompleteChannelMonitorUpdate(PaymentCompleteUpdate),
+
+	/// Acknowledges the [`MonitorEvent`] which reported the HTLC resolution behind the event this
+	/// action is attached to, once that event has been handled.
+	///
+	/// Added in LDK 0.4. Not persisted to disk as that would break serialization for LDK 0.3-.
+	AckMonitorEvent { event_src: MonitorEventSource },
 }
 impl_ser_tlv_based_enum!(EventCompletionAction,
 	(0, ReleaseRAAChannelMonitorUpdate) => {
@@ -1817,6 +1835,10 @@ impl_ser_tlv_based_enum!(EventCompletionAction,
 			ChannelId::v1_from_funding_outpoint(channel_funding_outpoint.unwrap())
 		})),
 		(5, monitor_event_source, option),
+	},
+	// Never written, but the macro requires every variant to be listed.
+	(2, AckMonitorEvent) => {
+		(1, event_src, required),
 	}
 	{1, ReleasePaymentCompleteChannelMonitorUpdate} => (),
 );
@@ -1826,6 +1848,7 @@ impl EventCompletionAction {
 		match self {
 			Self::ReleaseRAAChannelMonitorUpdate { channel_id, .. } => *channel_id,
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => update.channel_id,
+			Self::AckMonitorEvent { event_src } => event_src.channel_id,
 		}
 	}
 
@@ -1833,6 +1856,7 @@ impl EventCompletionAction {
 		match self {
 			Self::ReleaseRAAChannelMonitorUpdate { .. } => None,
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => Some(update.htlc_id),
+			Self::AckMonitorEvent { .. } => None,
 		}
 	}
 
@@ -1842,31 +1866,36 @@ impl EventCompletionAction {
 				*monitor_event_source
 			},
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(update) => update.monitor_event_source,
+			Self::AckMonitorEvent { event_src } => Some(*event_src),
 		}
 	}
 
-	/// The action to attach to the [`Event`] resulting from a claim of an outbound HTLC.
-	fn for_outbound_claim(
+	/// The action to attach to the [`Event::PaymentSent`] or [`Event::PaymentFailed`] resulting from
+	/// an outbound HTLC resolution.
+	fn for_outbound_resolution(
 		htlc_id: SentHTLCId, channel_id: ChannelId, channel_funding_outpoint: OutPoint,
-		counterparty_node_id: PublicKey, channel_is_closed: bool, from_onchain: bool,
+		counterparty_node_id: PublicKey, claimed: bool, channel_is_closed: bool,
+		from_onchain: bool,
 	) -> Self {
-		let event_id = htlc_monitor_event_id(htlc_id, true, from_onchain);
-		let monitor_event_source = Some(MonitorEventSource { event_id, channel_id });
+		let event_id = htlc_monitor_event_id(htlc_id, claimed, from_onchain);
+		let monitor_event_source = MonitorEventSource { event_id, channel_id };
 		if channel_is_closed {
 			Self::ReleasePaymentCompleteChannelMonitorUpdate(PaymentCompleteUpdate {
 				counterparty_node_id,
 				channel_funding_outpoint,
 				channel_id,
 				htlc_id,
-				monitor_event_source,
+				monitor_event_source: Some(monitor_event_source),
 			})
-		} else {
+		} else if claimed {
 			Self::ReleaseRAAChannelMonitorUpdate {
 				counterparty_node_id,
 				channel_funding_outpoint: Some(channel_funding_outpoint),
 				channel_id,
-				monitor_event_source,
+				monitor_event_source: Some(monitor_event_source),
 			}
+		} else {
+			Self::AckMonitorEvent { event_src: monitor_event_source }
 		}
 	}
 }
@@ -10184,7 +10213,7 @@ impl<
 	fn fail_htlc_backwards_internal(
 		&self, source: &HTLCSource, payment_hash: &PaymentHash, onion_error: &HTLCFailReason,
 		failure_type: HTLCHandlingFailureType,
-		mut from_monitor_update_completion: Option<PaymentCompleteUpdate>,
+		mut from_monitor_update_completion: Option<EventCompletionAction>,
 	) {
 		// Ensure that no peer state channel storage lock is held when calling this function.
 		// This ensures that future code doesn't introduce a lock-order requirement for
@@ -10238,7 +10267,7 @@ impl<
 					&mut from_monitor_update_completion,
 					&logger,
 				);
-				if let Some(update) = from_monitor_update_completion {
+				if let Some(action) = from_monitor_update_completion {
 					// If `fail_htlc` didn't `take` the post-event action, we should go ahead and
 					// complete it here as the failure was duplicative - we've already handled it.
 					// This can happen in rare cases where a MonitorUpdate is replayed after
@@ -10246,8 +10275,6 @@ impl<
 					// though the ChannelManager was).
 					// For such cases, we also check that there's no existing pending event to
 					// complete this action already, which we let finish instead.
-					let action =
-						EventCompletionAction::ReleasePaymentCompleteChannelMonitorUpdate(update);
 					let have_action = {
 						let pending_events = self.pending_events.lock().unwrap();
 						pending_events.iter().any(|(_, act)| act.as_ref() == Some(&action))
@@ -11001,14 +11028,16 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 				let channel_is_closed = from_onchain || {
 					self.channel_is_closed(&next_channel_id, &next_channel_counterparty_node_id)
 				};
-				let mut ev_completion_action = Some(EventCompletionAction::for_outbound_claim(
-					htlc_id,
-					next_channel_id,
-					next_channel_outpoint,
-					next_channel_counterparty_node_id,
-					channel_is_closed,
-					from_onchain,
-				));
+				let mut ev_completion_action =
+					Some(EventCompletionAction::for_outbound_resolution(
+						htlc_id,
+						next_channel_id,
+						next_channel_outpoint,
+						next_channel_counterparty_node_id,
+						true,
+						channel_is_closed,
+						from_onchain,
+					));
 				let logger = WithContext::for_payment(
 					&self.logger,
 					path.hops.first().map(|hop| hop.pubkey),
@@ -11218,14 +11247,30 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 
 		self.forward_htlcs(htlc_forwards);
 		self.finalize_claims(finalized_claimed_htlcs);
-		for failure in failed_htlcs {
-			let failure_type = failure.0.failure_type(counterparty_node_id, channel_id);
+		for (source, payment_hash, reason) in failed_htlcs {
+			let failure_type = source.failure_type(counterparty_node_id, channel_id);
+			// For outbound payments, the resulting `Event` acks the monitor event reporting the
+			// failure once it has been handled.
+			let completion_action = match &source {
+				HTLCSource::OutboundRoute { .. } => {
+					Some(EventCompletionAction::for_outbound_resolution(
+						SentHTLCId::from_source(&source),
+						channel_id,
+						funding_txo,
+						counterparty_node_id,
+						false,
+						false,
+						false,
+					))
+				},
+				_ => None,
+			};
 			self.fail_htlc_backwards_internal(
-				&failure.0,
-				&failure.1,
-				&failure.2,
+				&source,
+				&payment_hash,
+				&reason,
 				failure_type,
-				None,
+				completion_action,
 			);
 		}
 		self.prune_persisted_inbound_htlc_onions(
@@ -14736,107 +14781,130 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 							Some(channel_id),
 							Some(htlc_update.payment_hash),
 						);
-						if let Some(preimage) = htlc_update.payment_preimage {
-							let is_channel_closed = htlc_update.update_originated_in_monitor
-								// This check is racy, but that's ok because the worst that can happen if the
-								// channel closes later on is that we've queued the wrong EventCompletionAction
-								// below, which could leave the payment dangling until the next restart.
-								|| self.channel_is_closed(&channel_id, &counterparty_node_id);
-							let htlc_id = SentHTLCId::from_source(&htlc_update.source);
+						let is_channel_closed = htlc_update.update_originated_in_monitor
+							// This check is racy, but that's ok because the worst that can happen if the
+							// channel closes later on is that we've queued the wrong EventCompletionAction
+							// below, which could leave the payment dangling until the next restart.
+							|| self.channel_is_closed(&channel_id, &counterparty_node_id);
+						let is_outbound_payment =
+							matches!(htlc_update.source, HTLCSource::OutboundRoute { .. });
 
-							if let HTLCSource::OutboundRoute { payment_id, .. } =
-								&htlc_update.source
-							{
-								// If this is a redundant claim of an outbound payment and an Event is already
-								// queued, refresh the Event's completion action in case it needs updating due to
-								// e.g. a channel closure or an upgrade/downgrade.
-								let mut pending_events = self.pending_events.lock().unwrap();
-								let pending_event_opt = pending_events.iter_mut().find(
-									|(event, _)| matches!(event, Event::PaymentSent { payment_id: Some(id), .. } if id == payment_id),
-								);
-								if let Some((_, action_opt)) = pending_event_opt {
-									let mut should_update_action = true;
+						let htlc_id = SentHTLCId::from_source(&htlc_update.source);
 
-									// Avoid updating the completion action if it already corresponds to a different
-									// monitor event or HTLC.
-									if let Some(action) = action_opt {
-										if action
-											.monitor_event_source()
-											.is_some_and(|src| src != monitor_event_source)
-										{
-											should_update_action = false;
-										}
-										if action.channel_id() != channel_id
-											|| action.htlc_id().is_some_and(|id| id != htlc_id)
-										{
-											should_update_action = false;
-										}
+						if let HTLCSource::OutboundRoute { payment_id, .. } = &htlc_update.source {
+							let is_claim = matches!(
+								htlc_update.resolution,
+								OutboundHTLCResolution::Claimed { .. }
+							);
+							// If this is a redundant resolution of an outbound payment and an Event is already
+							// queued, refresh the Event's completion action in case it needs updating due to
+							// e.g. a channel closure or an upgrade/downgrade.
+							let mut pending_events = self.pending_events.lock().unwrap();
+							let pending_event_opt =
+								pending_events.iter_mut().find(|(event, _)| match event {
+									Event::PaymentSent { payment_id: Some(id), .. } => {
+										is_claim && id == payment_id
+									},
+									Event::PaymentFailed { payment_id: id, .. } => {
+										!is_claim && id == payment_id
+									},
+									_ => false,
+								});
+							if let Some((_, action_opt)) = pending_event_opt {
+								let mut should_update_action = true;
+
+								// Avoid updating the completion action if it already corresponds to a different
+								// monitor event or HTLC.
+								if let Some(action) = action_opt {
+									if action
+										.monitor_event_source()
+										.is_some_and(|src| src != monitor_event_source)
+									{
+										should_update_action = false;
 									}
-
-									if should_update_action {
-										*action_opt =
-											Some(EventCompletionAction::for_outbound_claim(
-												htlc_id,
-												channel_id,
-												funding_outpoint,
-												counterparty_node_id,
-												is_channel_closed,
-												htlc_update.update_originated_in_monitor,
-											));
+									if action.channel_id() != channel_id
+										|| action.htlc_id().is_some_and(|id| id != htlc_id)
+									{
+										should_update_action = false;
 									}
 								}
-							}
 
-							if is_channel_closed {
-								log_trace!(
-									logger,
-									"Claiming HTLC with preimage {} from our monitor",
-									preimage
-								);
-								// Claim the funds from the previous hop, if there is one. Because this is in response to a
-								// chain event, no attribution data is available.
-								self.claim_funds_internal(
-									htlc_update.source,
-									preimage,
-									htlc_update.htlc_value_satoshis * 1000,
-									None,
-									htlc_update.update_originated_in_monitor,
-									counterparty_node_id,
-									funding_outpoint,
-									channel_id,
-									None,
-									None,
-									None,
-									true,
-								);
+								if should_update_action {
+									*action_opt =
+										Some(EventCompletionAction::for_outbound_resolution(
+											htlc_id,
+											channel_id,
+											funding_outpoint,
+											counterparty_node_id,
+											is_claim,
+											is_channel_closed,
+											htlc_update.update_originated_in_monitor,
+										));
+								}
 							}
+						}
 
-							if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
-								action.as_ref().and_then(|action| action.monitor_event_source())
-									== Some(monitor_event_source)
-							}) {
-								self.chain_monitor.ack_monitor_event(monitor_event_source);
-							}
-						} else {
-							log_trace!(logger, "Failing HTLC from our monitor");
-							let failure_reason = LocalHTLCFailureReason::OnChainTimeout;
-							let failure_type =
-								htlc_update.source.failure_type(counterparty_node_id, channel_id);
-							let reason = HTLCFailReason::from_failure_code(failure_reason);
-							let completion_update = Some(PaymentCompleteUpdate {
-								counterparty_node_id,
-								channel_funding_outpoint: funding_outpoint,
-								channel_id,
-								htlc_id: SentHTLCId::from_source(&htlc_update.source),
-								monitor_event_source: None,
-							});
-							self.fail_htlc_backwards_internal(
-								&htlc_update.source,
-								&htlc_update.payment_hash,
-								&reason,
-								failure_type,
-								completion_update,
-							);
+						match htlc_update.resolution {
+							OutboundHTLCResolution::Claimed { preimage } => {
+								if is_channel_closed {
+									log_trace!(
+										logger,
+										"Claiming HTLC with preimage {} from our monitor",
+										preimage
+									);
+									// Claim the funds from the previous hop, if there is one. Because this is in response to a
+									// chain event, no attribution data is available.
+									self.claim_funds_internal(
+										htlc_update.source,
+										preimage,
+										htlc_update.htlc_value_satoshis * 1000,
+										None,
+										htlc_update.update_originated_in_monitor,
+										counterparty_node_id,
+										funding_outpoint,
+										channel_id,
+										None,
+										None,
+										None,
+										true,
+									);
+								}
+							},
+							OutboundHTLCResolution::Failed { ref reason } => {
+								// Outbound payments are failed back here even over open channels, as HTLC
+								// monitor events are only surfaced once the monitor update which generated
+								// them has been persisted. The channel also fails the HTLC back once that
+								// update completes, and whichever of the two happens second is a no-op.
+								if is_channel_closed || is_outbound_payment {
+									log_trace!(logger, "Failing HTLC from our monitor");
+									let failure_type = htlc_update
+										.source
+										.failure_type(counterparty_node_id, channel_id);
+									let completion_action =
+										EventCompletionAction::for_outbound_resolution(
+											SentHTLCId::from_source(&htlc_update.source),
+											channel_id,
+											funding_outpoint,
+											counterparty_node_id,
+											false,
+											is_channel_closed,
+											htlc_update.update_originated_in_monitor,
+										);
+									self.fail_htlc_backwards_internal(
+										&htlc_update.source,
+										&htlc_update.payment_hash,
+										reason,
+										failure_type,
+										Some(completion_action),
+									);
+								}
+							},
+						}
+
+						if !self.pending_events.lock().unwrap().iter().any(|(_, action)| {
+							action.as_ref().and_then(|action| action.monitor_event_source())
+								== Some(monitor_event_source)
+						}) {
 							self.chain_monitor.ack_monitor_event(monitor_event_source);
 						}
 					},
@@ -16730,6 +16798,9 @@ impl<
 							self.handle_monitor_update_completion_actions(actions);
 						}
 					}
+				},
+				EventCompletionAction::AckMonitorEvent { event_src: _ } => {
+					// event_src was acked at the top of the loop
 				},
 			}
 		}
@@ -19572,7 +19643,9 @@ impl<
 		// LDK versions prior to 0.0.115 don't support post-event actions, thus if there's no
 		// actions at all, skip writing the required TLV. Otherwise, pre-0.0.115 versions will
 		// refuse to read the new ChannelManager.
-		let events_not_backwards_compatible = events.iter().any(|(_, action)| action.is_some());
+		let events_not_backwards_compatible = events
+			.iter()
+			.any(|(_, action)| action.as_ref().is_some_and(|action| !matches!(action, EventCompletionAction::AckMonitorEvent { .. })));
 		if events_not_backwards_compatible {
 			// If we're gonna write a even TLV that will overwrite our events anyway we might as
 			// well save the space and not write any events here.
@@ -19692,7 +19765,10 @@ impl PendingEventsWriter<'_> {
 		(self.events_to_persist().count() as u64).write(w)?;
 		for (event, action) in self.events_to_persist() {
 			event.write(w)?;
-			action.write(w)?;
+			action
+				.as_ref()
+				.filter(|action| !matches!(action, EventCompletionAction::AckMonitorEvent { .. }))
+				.write(w)?;
 		}
 		Ok(())
 	}
@@ -21288,12 +21364,16 @@ impl<
 							"Failing HTLC with payment hash {} as it was resolved on-chain.",
 							payment_hash
 						);
+						let htlc_id = SentHTLCId::from_source(&htlc_source);
 						let completion_action = Some(PaymentCompleteUpdate {
 							counterparty_node_id: monitor.get_counterparty_node_id(),
 							channel_funding_outpoint: monitor.get_funding_txo(),
 							channel_id: monitor.channel_id(),
-							htlc_id: SentHTLCId::from_source(&htlc_source),
-							monitor_event_source: None,
+							htlc_id,
+							monitor_event_source: Some(MonitorEventSource {
+								event_id: htlc_monitor_event_id(htlc_id, false, true),
+								channel_id: monitor.channel_id(),
+							}),
 						});
 
 						failed_htlcs.push((
@@ -22014,7 +22094,7 @@ impl<
 				&hash,
 				&reason,
 				failure_type,
-				ev_action,
+				ev_action.map(EventCompletionAction::ReleasePaymentCompleteChannelMonitorUpdate),
 			);
 		}
 		for ((_, hash), htlcs) in already_forwarded_htlcs.into_iter() {

@@ -1895,9 +1895,17 @@ fn removed_payment_no_manager_persistence() {
 	nodes[0].node.peer_disconnected(nodes[1].node.get_our_node_id());
 	reconnect_nodes(ReconnectArgs::new(&nodes[0], &nodes[1]));
 
+	// The HTLC is failed back twice: once via the reload-time scan for HTLCs which are missing
+	// from the (newer) ChannelMonitor, and once when the monitor's still-unacked HTLCEvent for
+	// the off-chain failure is replayed. Because the outbound channel is closed by the time the
+	// event is processed, it is indistinguishable from an on-chain resolution and is failed
+	// backwards redundantly.
 	expect_and_process_pending_htlcs_and_htlc_handling_failed(
 		&nodes[1],
-		&[HTLCHandlingFailureType::Forward { node_id: Some(nodes[2].node.get_our_node_id()), channel_id: chan_id_2 }]
+		&[
+			HTLCHandlingFailureType::Forward { node_id: Some(nodes[2].node.get_our_node_id()), channel_id: chan_id_2 },
+			HTLCHandlingFailureType::Forward { node_id: Some(nodes[2].node.get_our_node_id()), channel_id: chan_id_2 },
+		]
 	);
 	check_added_monitors(&nodes[1], 1);
 	let events = nodes[1].node.get_and_clear_pending_msg_events();

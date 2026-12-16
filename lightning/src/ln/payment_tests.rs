@@ -12,7 +12,8 @@
 //! payments thereafter.
 
 use crate::chain::channelmonitor::{
-	ANTI_REORG_DELAY, HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS,
+	MonitorEvent, OutboundHTLCResolution, ANTI_REORG_DELAY, HTLC_FAIL_BACK_BUFFER,
+	LATENCY_GRACE_PERIOD_BLOCKS,
 };
 use crate::chain::{Confirm, Listen};
 use crate::events::{
@@ -3543,13 +3544,15 @@ fn auto_retry_zero_attempts_send_error() {
 fn fails_paying_after_rejected_by_payee() {
 	let chanmon_cfgs = create_chanmon_cfgs(2);
 	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let (persister, chain_monitor);
 	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let node_a_reload;
 	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
 
 	let node_a_id = nodes[0].node.get_our_node_id();
 	let node_b_id = nodes[1].node.get_our_node_id();
 
-	create_announced_chan_between_nodes(&nodes, 0, 1);
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
 
 	// Marshall data to send the payment
 	let amt_msat = 20_000;
@@ -3585,8 +3588,29 @@ fn fails_paying_after_rejected_by_payee() {
 	nodes[1].node.fail_htlc_backwards(&payment_hash);
 	let fail_type = HTLCHandlingFailureType::Receive { payment_hash };
 	expect_and_process_pending_htlcs_and_htlc_handling_failed(&nodes[1], &[fail_type]);
-	let reason = PaymentFailureReason::RecipientRejected;
-	pass_failed_payment_back(&nodes[0], &[&[&nodes[1]]], false, payment_hash, reason);
+	check_added_monitors(&nodes[1], 1);
+	let updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
+	assert_eq!(updates.update_fail_htlcs.len(), 1);
+	nodes[0].node.handle_update_fail_htlc(node_b_id, &updates.update_fail_htlcs[0]);
+	do_commitment_signed_dance(&nodes[0], &nodes[1], &updates.commitment_signed, false, false);
+
+	// Reload the node, check that the monitor event for the failure is acknowledged after
+	// PaymentFailed is processed by the user.
+	let manager_ser = nodes[0].node.encode();
+	let monitor_ser = get_monitor!(nodes[0], chan_id).encode();
+	reload_node!(nodes[0], manager_ser, &[&monitor_ser], persister, chain_monitor, node_a_reload);
+	assert_eq!(nodes[0].node.list_channels().len(), 1);
+
+	assert!(nodes[0].node.pending_events.lock().unwrap().iter().any(|(event, _)| {
+		matches!(event, Event::PaymentFailed { payment_hash: Some(hash), .. } if *hash == payment_hash)
+	}));
+	let unacked_events = get_monitor!(nodes[0], chan_id).list_unacked_monitor_events();
+	assert!(matches!(unacked_events.as_slice(), [(_, MonitorEvent::HTLCEvent(update))]
+		if update.payment_hash == payment_hash && !update.update_originated_in_monitor
+			&& matches!(update.resolution, OutboundHTLCResolution::Failed { .. })));
+
+	expect_payment_failed!(nodes[0], payment_hash, true);
+	assert!(get_monitor!(nodes[0], chan_id).list_unacked_monitor_events().is_empty());
 }
 
 #[test]

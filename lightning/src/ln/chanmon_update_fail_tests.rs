@@ -15,7 +15,8 @@
 use crate::chain::chaininterface::LowerBoundedFeeEstimator;
 use crate::chain::chainmonitor::ChainMonitor;
 use crate::chain::channelmonitor::{
-	ChannelMonitor, MonitorEvent, ANTI_REORG_DELAY, LATENCY_GRACE_PERIOD_BLOCKS,
+	ChannelMonitor, MonitorEvent, OutboundHTLCResolution, ANTI_REORG_DELAY,
+	LATENCY_GRACE_PERIOD_BLOCKS,
 };
 use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
@@ -6712,7 +6713,8 @@ fn do_test_stale_manager_with_since_sent_htlc(stale_manager_htlc_state: StaleMan
 		assert!(monitor.get_all_current_outbound_htlcs().is_empty());
 		assert!(monitor.list_unacked_monitor_events().iter().any(|(_, event)| {
 			matches!(event, MonitorEvent::HTLCEvent(update)
-				if update.payment_hash == payment_hash_2 && update.payment_preimage == Some(preimage_2))
+				if update.payment_hash == payment_hash_2
+					&& update.resolution == OutboundHTLCResolution::Claimed { preimage: preimage_2 })
 		}));
 	}
 
@@ -6948,26 +6950,28 @@ fn do_test_force_close_with_monitor_pending_htlc_fail(
 			ev => panic!("Unexpected event: {ev:?}"),
 		}
 	}
-	assert_eq!(events.len(), 1, "{events:?}");
-	match &events[0] {
-		Event::HTLCHandlingFailed { failure_type, failure_reason, .. } => {
-			let expected_type = HTLCHandlingFailureType::Forward {
-				node_id: Some(node_c_id),
-				channel_id: chan_id_bc,
-			};
-			assert_eq!(*failure_type, expected_type);
-			let reason = LocalHTLCFailureReason::OnChainTimeout;
-			assert_eq!(*failure_reason, Some(HTLCHandlingFailureReason::Local { reason }));
-		},
-		ev => panic!("Unexpected event: {ev:?}"),
+	assert_eq!(events.len(), 2, "{events:?}");
+	let expected_type =
+		HTLCHandlingFailureType::Forward { node_id: Some(node_c_id), channel_id: chan_id_bc };
+	let expected_reasons = [
+		HTLCHandlingFailureReason::Downstream,
+		HTLCHandlingFailureReason::Local { reason: LocalHTLCFailureReason::OnChainTimeout },
+	];
+	for (event, expected_reason) in events.iter().zip(expected_reasons) {
+		match event {
+			Event::HTLCHandlingFailed { failure_type, failure_reason, .. } => {
+				assert_eq!(*failure_type, expected_type);
+				assert_eq!(*failure_reason, Some(expected_reason));
+			},
+			ev => panic!("Unexpected event: {ev:?}"),
+		}
 	}
 	expect_and_process_pending_htlcs(&nodes[1], false);
 	check_added_monitors(&nodes[1], 1);
 	let bs_updates = get_htlc_update_msgs(&nodes[1], &node_a_id);
 	nodes[0].node.handle_update_fail_htlc(node_b_id, &bs_updates.update_fail_htlcs[0]);
 	do_commitment_signed_dance(&nodes[0], &nodes[1], &bs_updates.commitment_signed, false, false);
-	let conditions = PaymentFailedConditions::new().blamed_chan_closed(true);
-	expect_payment_failed_conditions(&nodes[0], payment_hash, false, conditions);
+	expect_payment_failed_conditions(&nodes[0], payment_hash, true, PaymentFailedConditions::new());
 }
 
 #[test]
