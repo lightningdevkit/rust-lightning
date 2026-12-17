@@ -236,6 +236,7 @@ struct DisclosedFields {
 /// [`payer_signing_pubkey`]: PayerProof::payer_signing_pubkey
 /// [`payment_hash`]: PayerProof::payment_hash
 /// [`issuer_signing_pubkey`]: PayerProof::issuer_signing_pubkey
+#[derive(Clone)]
 pub struct PayerProofBuilder<S: SigningPubkeyStrategy> {
 	/// The paid invoice's TLV bytes, kept so the selective disclosure can be recomputed at build
 	/// time once the caller has finished choosing which types to include. Owned (rather than a
@@ -432,6 +433,7 @@ fn proof_signature_hash(bytes: &[u8]) -> TaggedHash {
 /// computed `proof_signature` TLV between them to produce the final
 /// [`PayerProof`] bytes, so no second serialisation pass is needed. The
 /// [`TaggedHash`] is computed up front over the same concatenated stream.
+#[derive(Clone)]
 pub struct UnsignedPayerProof {
 	/// Bytes of the included invoice records up to and including the
 	/// `invoice_signature` TLV (`PAYER_PROOF_ISSUER_SIGNATURE_TYPE`).
