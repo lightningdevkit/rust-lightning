@@ -66,8 +66,8 @@ pub trait UtxoLookup {
 	/// unknown.
 	///
 	/// An `async_completion_notifier` is provided which should be
-	/// [`UtxoCompletionNotifier::notify`]ed upon resolution of the [`UtxoFuture`] in case this
-	/// method returns [`UtxoResult::Async`].
+	/// [`UtxoCompletionNotifier::notify`]ed via [`UtxoFuture::resolve`] in case this method returns
+	/// [`UtxoResult::Async`].
 	///
 	/// [`short_channel_id`]: https://github.com/lightning/bolts/blob/master/07-routing-gossip.md#definition-of-short_channel_id
 	fn get_utxo(
