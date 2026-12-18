@@ -12062,9 +12062,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			self.send_channel_ready(pending_msg_events, channel, msg);
 		}
 
-		// If we just finished a pending interactive funding negotiation and are ready to broadcast
-		// the transaction, `funding_broadcastable` will only contain the transaction for a
-		// dual-funded channel. Splice transactions need to be broadcast separately.
+		// `funding_broadcastable` is the channel's current funding transaction while it remains
+		// unconfirmed. An interactively funded transaction that just finished signing, such as a
+		// splice, may spend it, so it is broadcast afterwards. For a dual-funded channel open, both
+		// are the same transaction, which is broadcast once as the channel's funding.
 		if let Some(tx) = funding_broadcastable {
 			if channel.context.is_manual_broadcast() {
 				log_info!(logger, "Not broadcasting funding transaction with txid {} as it is manually managed", tx.compute_txid());
@@ -12079,9 +12080,12 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					}
 				};
 			} else {
-				if let Some((funding_tx, tx_type)) = funding_tx_signed.as_ref().and_then(|v| v.funding_tx.as_ref()) {
+				if let Some((funding_tx, _)) = funding_tx_signed
+					.as_ref()
+					.and_then(|v| v.funding_tx.as_ref())
+					.filter(|(_, tx_type)| matches!(tx_type, TransactionType::Funding { .. }))
+				{
 					debug_assert_eq!(&tx, funding_tx);
-					debug_assert!(matches!(tx_type, TransactionType::Funding { .. }));
 				}
 				log_info!(logger, "Broadcasting funding transaction with txid {}", tx.compute_txid());
 				self.tx_broadcaster.broadcast_transactions(&[(
@@ -12089,7 +12093,8 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 					TransactionType::Funding { channels: vec![(counterparty_node_id, channel.context.channel_id())] },
 				)]);
 			}
-		} else if let Some((tx, tx_type)) = funding_tx_signed
+		}
+		if let Some((tx, tx_type)) = funding_tx_signed
 			.as_mut()
 			.and_then(|v| v.funding_tx.take())
 			.filter(|(_, tx_type)| matches!(tx_type, TransactionType::InteractiveFunding { .. }))
