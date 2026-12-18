@@ -14,7 +14,7 @@
 use crate::chain::channelmonitor::{
 	ANTI_REORG_DELAY, HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS,
 };
-use crate::chain::{Confirm, Listen};
+use crate::chain::{ChannelMonitorUpdateStatus, Confirm, Listen};
 use crate::events::{
 	ClosureReason, Event, HTLCHandlingFailureType, PathFailure, PaymentFailureReason,
 	PaymentPurpose,
@@ -1868,6 +1868,41 @@ fn successful_probe_yields_event() {
 
 	expect_probe_successful_events(&nodes[0], vec![res]);
 
+	assert!(!nodes[0].node.has_pending_payments());
+}
+
+#[test]
+fn probe_with_monitor_update_in_progress_is_sent() {
+	// If the first hop's `ChannelMonitorUpdate` completes asynchronously, the probe HTLC is held
+	// until the update completes and is then sent, just like an HTLC from `send_payment`.
+	// `send_probe` must report such a probe as sent: it is tracked and will result in a
+	// `ProbeSuccessful` or `ProbeFailed` event.
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+
+	let chan_id = create_announced_chan_between_nodes(&nodes, 0, 1).2;
+	create_announced_chan_between_nodes(&nodes, 1, 2);
+
+	let (route, _, _, _) = get_route_and_payment_hash!(&nodes[0], nodes[2], 100_000);
+
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+	let res = nodes[0].node.send_probe(route.paths[0].clone()).unwrap();
+
+	// Nothing is sent until the monitor update completes, but the probe is already tracked.
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	assert!(nodes[0].node.has_pending_payments());
+
+	chanmon_cfgs[0].persister.set_update_ret(ChannelMonitorUpdateStatus::Completed);
+	let (latest_update, _) = nodes[0].chain_monitor.get_latest_mon_update_id(chan_id);
+	nodes[0].chain_monitor.chain_monitor.channel_monitor_updated(chan_id, latest_update).unwrap();
+	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
+
+	let expected_route: &[(&[&Node], PaymentHash)] = &[(&[&nodes[1], &nodes[2]], res.0)];
+	send_probe_along_route(&nodes[0], expected_route);
+
+	expect_probe_successful_events(&nodes[0], vec![res]);
 	assert!(!nodes[0].node.has_pending_payments());
 }
 
