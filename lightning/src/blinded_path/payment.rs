@@ -1060,15 +1060,42 @@ pub(super) fn blinded_hops<F: ForwardTlvsInfo, T: secp256k1::Signing + secp256k1
 		.map(|node| (node.node_id, None))
 		.chain(dummy_tlvs.iter().map(|_| (payee_node_id, Some(local_node_receive_key))))
 		.chain(core::iter::once((payee_node_id, Some(local_node_receive_key))));
-	let tlvs = intermediate_nodes
+	let intermediate_tlvs = intermediate_nodes
 		.iter()
 		.map(|node| BlindedPaymentTlvsRef::Forward(&node.tlvs))
-		.chain(dummy_tlvs.iter().map(|tlvs| BlindedPaymentTlvsRef::Dummy(tlvs)))
-		.chain(core::iter::once(BlindedPaymentTlvsRef::Receive(&payee_tlvs)));
+		.chain(dummy_tlvs.iter().map(|tlvs| BlindedPaymentTlvsRef::Dummy(tlvs)));
 
-	let path = pks.zip(
-		tlvs.map(|tlv| BlindedPathWithPadding { tlvs: tlv, round_off: PAYMENT_PADDING_ROUND_OFF }),
-	);
+	// Use a shared size for real and dummy forwarding hops so their lengths do not distinguish them.
+	let padded_len =
+		|tlvs, round_off| BlindedPathWithPadding { tlvs, round_off }.serialized_length();
+
+	let mut intermediate_target_len = intermediate_tlvs
+		.clone()
+		.map(|tlvs| padded_len(tlvs, PAYMENT_PADDING_ROUND_OFF))
+		.max()
+		.unwrap_or(PAYMENT_PADDING_ROUND_OFF);
+
+	// Padding includes a TLV type and length field. The length field grows from one to three
+	// bytes when the padding data reaches 253 bytes. This makes total padding sizes of 255
+	// and 256 bytes impossible: 252 bytes of padding data adds 254 bytes in total, while
+	// 253 bytes adds 257 bytes.
+	// If any forwarding hop cannot reach the shared target size exactly, increase the target
+	// by PAYMENT_PADDING_ROUND_OFF and retry until all forwarding hops can reach it.
+	while intermediate_tlvs
+		.clone()
+		.any(|tlvs| padded_len(tlvs, intermediate_target_len) != intermediate_target_len)
+	{
+		intermediate_target_len += PAYMENT_PADDING_ROUND_OFF;
+	}
+
+	let tlvs = intermediate_tlvs
+		.map(|tlv| BlindedPathWithPadding { tlvs: tlv, round_off: intermediate_target_len })
+		.chain(core::iter::once(BlindedPathWithPadding {
+			tlvs: BlindedPaymentTlvsRef::Receive(&payee_tlvs),
+			round_off: PAYMENT_PADDING_ROUND_OFF,
+		}));
+
+	let path = pks.zip(tlvs);
 
 	// Debug invariant: all non-final hops must have identical serialized size.
 	#[cfg(debug_assertions)]
@@ -1320,11 +1347,106 @@ mod tests {
 		PaymentForwardNode, PaymentRelay, ReceiveTlvs,
 	};
 	use crate::ln::functional_test_utils::TEST_FINAL_CLTV;
+	use crate::sign::ReceiveAuthKey;
 	use crate::types::features::BlindedHopFeatures;
 	use crate::types::payment::PaymentSecret;
-	use bitcoin::secp256k1::PublicKey;
+	use crate::util::ser::Writeable;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 	use super::{bucket_fee_base_msat, bucket_fee_proportional_millionths};
+
+	/// Forwarding policies and feature lengths must not expose different hop lengths, including
+	/// when padding needs a larger BigSize prefix or the initial target cannot be represented.
+	#[test]
+	fn blinded_hops_share_padding_across_buckets() {
+		// Vary forwarding policies and feature lengths to check that all real forwarding hops
+		// and the dummy hop receive equal padding lengths, including when the shared target
+		// must increase more than once. Expected payload lengths include the 16-byte
+		// authentication tag.
+		for (small_features_lens, large_features_len, expected_payload_len) in [
+			// Check that hops which would independently pad to different sizes instead share
+			// the larger size: 60 bytes plus the 16-byte authentication tag.
+			(&[0][..], 0, 76),
+			// Check that smaller hops can reach a 300-byte shared size even when their padding
+			// needs a three-byte BigSize length field.
+			(&[0][..], 250, 316),
+			// Check both unreachable padding sizes: these hops need 256 or 255 additional bytes
+			// to reach 300. Raising the shared size to 330 lets every forwarding hop reach it.
+			(&[18][..], 250, 346),
+			(&[19][..], 250, 346),
+			// Check that raising the shared size once is not enough: one hop cannot reach 300,
+			// and another cannot reach 330. Every forwarding hop can reach 360, so the code
+			// must keep checking after each increase.
+			(&[18, 48][..], 250, 376),
+		] {
+			let secp_ctx = Secp256k1::new();
+			let session_priv = SecretKey::from_slice(&[1; 32]).unwrap();
+			let node_id = PublicKey::from_secret_key(&secp_ctx, &session_priv);
+			let small_tlvs = ForwardTlvs {
+				short_channel_id: 42,
+				payment_relay: PaymentRelay {
+					cltv_expiry_delta: 40,
+					fee_proportional_millionths: 0,
+					fee_base_msat: 0,
+				},
+				payment_constraints: PaymentConstraints {
+					max_cltv_expiry: 1_000,
+					htlc_minimum_msat: 0,
+				},
+				next_blinding_override: None,
+				features: BlindedHopFeatures::empty(),
+			};
+			let mut large_tlvs = small_tlvs.clone();
+			large_tlvs.payment_relay.fee_base_msat = 65_536;
+			large_tlvs.payment_constraints.htlc_minimum_msat = 16_777_216;
+			// These lengths cross buckets independently of the padding helper's 28/29-byte boundary.
+			assert_eq!(small_tlvs.serialized_length(), 24);
+			assert_eq!(large_tlvs.serialized_length(), 31);
+			// Set only optional feature bits so feature length varies without requiring support
+			// for any unknown mandatory features.
+			large_tlvs.features = BlindedHopFeatures::from_le_bytes(vec![0xaa; large_features_len]);
+			let dummy_tlvs = DummyTlvs {
+				payment_relay: small_tlvs.payment_relay.clone(),
+				payment_constraints: small_tlvs.payment_constraints.clone(),
+			};
+			let intermediate_nodes: Vec<_> = small_features_lens
+				.iter()
+				.map(|&features_len| {
+					let mut tlvs = small_tlvs.clone();
+					tlvs.features = BlindedHopFeatures::from_le_bytes(vec![0xaa; features_len]);
+					tlvs
+				})
+				.chain(core::iter::once(large_tlvs))
+				.map(|tlvs| PaymentForwardNode { node_id, tlvs, htlc_maximum_msat: 100_000_000 })
+				.collect();
+			let receive_tlvs = ReceiveTlvs {
+				payment_secret: PaymentSecret([0; 32]),
+				payment_constraints: PaymentConstraints {
+					max_cltv_expiry: 1_000,
+					htlc_minimum_msat: 1,
+				},
+				payment_context: PaymentContext::Bolt12Refund(Bolt12RefundContext {
+					payment_metadata: None,
+					invoice_request: None,
+				}),
+			};
+			let hops = super::blinded_hops(
+				&secp_ctx,
+				&intermediate_nodes,
+				node_id,
+				&[dummy_tlvs],
+				receive_tlvs,
+				&session_priv,
+				ReceiveAuthKey([2; 32]),
+			);
+			// The path includes all real forwarding hops, one dummy hop, and the receiving hop.
+			assert_eq!(hops.len(), intermediate_nodes.len() + 2);
+			// All real forwarding hops and the dummy hop share a plaintext size and a 16-byte tag.
+			for hop in &hops[..hops.len() - 1] {
+				assert_eq!(hop.encrypted_payload.len(), expected_payload_len);
+			}
+		}
+	}
 
 	#[test]
 	fn buckets_forwarding_fees() {
