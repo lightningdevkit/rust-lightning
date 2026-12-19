@@ -3028,17 +3028,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				},
 				OnchainEvent::MaturingOutput {
 					descriptor: SpendableOutputDescriptor::DelayedPaymentOutput(ref descriptor) }
-				if event.transaction.as_ref().map(|tx| tx.input.iter().enumerate()
-					.any(|(input_idx, inp)|
-						 Some(inp.previous_output.txid) == confirmed_txid &&
-							inp.previous_output.vout == htlc_commitment_tx_output_idx &&
-								// A maturing output for an HTLC claim will always be at the same
-								// index as the HTLC input. This is true pre-anchors, as there's
-								// only 1 input and 1 output. This is also true post-anchors,
-								// because we have a SIGHASH_SINGLE|ANYONECANPAY signature from our
-								// channel counterparty.
-								descriptor.outpoint.index as usize == input_idx
-					))
+				// A maturing output for an HTLC claim has the same index as its input.
+				// Pre-anchors claims have only one input and output, while anchors claims
+				// preserve this pairing through the counterparty's SIGHASH_SINGLE|ANYONECANPAY
+				// signature. Look up that input directly to check which HTLC it spends.
+				if event.transaction.as_ref()
+					.and_then(|tx| tx.input.get(descriptor.outpoint.index as usize))
+					.map(|inp| Some(inp.previous_output.txid) == confirmed_txid &&
+						inp.previous_output.vout == htlc_commitment_tx_output_idx)
 					.unwrap_or(false)
 				=> {
 					debug_assert!(holder_delayed_output_pending.is_none());
@@ -7882,6 +7879,138 @@ mod tests {
 	use crate::prelude::*;
 
 	use std::str::FromStr;
+
+	/// Checks delayed HTLC balances for single claims and batches with a fee-paying input.
+	#[test]
+	fn test_htlc_balance_delayed_output_pairing() {
+		use super::{Balance, BalanceSource, OnchainEvent, OnchainEventEntry};
+		use crate::sign::{DelayedPaymentOutputDescriptor, SpendableOutputDescriptor};
+
+		let commitment_txid = Txid::from_byte_array([1; 32]);
+		let other_txid = Txid::from_byte_array([2; 32]);
+		let channel_id =
+			ChannelId::v1_from_funding_outpoint(OutPoint { txid: commitment_txid, index: 0 });
+		let key = PublicKey::from_secret_key(
+			&Secp256k1::new(),
+			&SecretKey::from_slice(&[42; 32]).unwrap(),
+		);
+
+		for htlc_count in [1, 3] {
+			let monitor = super::dummy_monitor(channel_id, |keys| keys);
+			let mut inner = monitor.inner.lock().unwrap();
+			let htlcs: Vec<_> = (0..htlc_count)
+				.map(|i| HTLCOutputInCommitment {
+					offered: false,
+					amount_msat: (i as u64 + 1) * 10_000_000,
+					cltv_expiry: 500,
+					payment_hash: PaymentHash([i as u8; 32]),
+					// Commitment output indices differ from their positions in the claim batch.
+					transaction_output_index: Some(2 * i as u32 + 3),
+				})
+				.collect();
+			let mut claim_tx = Transaction {
+				version: Version::TWO,
+				lock_time: LockTime::ZERO,
+				input: htlcs
+					.iter()
+					.map(|htlc| TxIn {
+						previous_output: BitcoinOutPoint::new(
+							commitment_txid,
+							htlc.transaction_output_index.unwrap(),
+						),
+						..Default::default()
+					})
+					.collect(),
+				output: htlcs
+					.iter()
+					.map(|htlc| TxOut {
+						value: htlc.to_bitcoin_amount(),
+						script_pubkey: ScriptBuf::new(),
+					})
+					.collect(),
+			};
+			if htlc_count > 1 {
+				// A batch can include a wallet input which must not be confused with an HTLC.
+				claim_tx.input.push(TxIn {
+					previous_output: BitcoinOutPoint::new(other_txid, 3),
+					..Default::default()
+				});
+			}
+			for (i, output) in claim_tx.output.iter().enumerate() {
+				inner.onchain_events_awaiting_threshold_conf.push(OnchainEventEntry {
+					txid: claim_tx.compute_txid(),
+					height: 100,
+					block_hash: None,
+					transaction: Some(claim_tx.clone()),
+					event: OnchainEvent::MaturingOutput {
+						descriptor: SpendableOutputDescriptor::DelayedPaymentOutput(
+							DelayedPaymentOutputDescriptor {
+								outpoint: OutPoint {
+									txid: claim_tx.compute_txid(),
+									index: i as u16,
+								},
+								per_commitment_point: key,
+								to_self_delay: 144,
+								output: output.clone(),
+								revocation_pubkey: RevocationKey(key),
+								channel_keys_id: [0; 32],
+								channel_value_satoshis: 1_000_000,
+								channel_transaction_parameters: None,
+							},
+						),
+					},
+				});
+			}
+
+			// Each delayed output keeps its HTLC's amount and waits for the claim's CSV delay.
+			for htlc in &htlcs {
+				assert_eq!(
+					inner.get_htlc_balance(htlc, None, true, false, Some(commitment_txid)),
+					Some(Balance::ClaimableAwaitingConfirmations {
+						amount_satoshis: htlc.amount_msat / 1000,
+						confirmation_height: 243,
+						source: BalanceSource::Htlc,
+					})
+				);
+			}
+
+			let unclaimed = Some(Balance::MaybePreimageClaimableHTLC {
+				amount_satoshis: htlcs[0].amount_msat / 1000,
+				expiry_height: htlcs[0].cltv_expiry,
+				payment_hash: htlcs[0].payment_hash,
+			});
+			let first_event = inner.onchain_events_awaiting_threshold_conf.remove(0);
+			// Other outputs carry the same transaction, including the first HTLC's input.
+			// Without its paired output event, that HTLC must not appear as a delayed balance.
+			assert_eq!(
+				inner.get_htlc_balance(&htlcs[0], None, true, false, Some(commitment_txid)),
+				unclaimed
+			);
+
+			inner.onchain_events_awaiting_threshold_conf.clear();
+			for invalid_case in 0..4 {
+				let mut event = first_event.clone();
+				match invalid_case {
+					0 => event.transaction = None,
+					1 => event.transaction.as_mut().unwrap().input.clear(),
+					2 => {
+						event.transaction.as_mut().unwrap().input[0].previous_output.txid =
+							other_txid
+					},
+					3 => event.transaction.as_mut().unwrap().input[0].previous_output.vout += 1,
+					_ => unreachable!(),
+				}
+				inner.onchain_events_awaiting_threshold_conf.push(event);
+				// Missing transactions, out-of-range input indices, and either outpoint mismatch
+				// cannot establish that the first HTLC has a delayed output awaiting maturity.
+				assert_eq!(
+					inner.get_htlc_balance(&htlcs[0], None, true, false, Some(commitment_txid)),
+					unclaimed
+				);
+				inner.onchain_events_awaiting_threshold_conf.clear();
+			}
+		}
+	}
 
 	#[test]
 	fn htlc_update_unknown_resolution_variant() -> Result<(), io::Error> {
