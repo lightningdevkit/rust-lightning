@@ -3028,17 +3028,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				},
 				OnchainEvent::MaturingOutput {
 					descriptor: SpendableOutputDescriptor::DelayedPaymentOutput(ref descriptor) }
-				if event.transaction.as_ref().map(|tx| tx.input.iter().enumerate()
-					.any(|(input_idx, inp)|
-						 Some(inp.previous_output.txid) == confirmed_txid &&
-							inp.previous_output.vout == htlc_commitment_tx_output_idx &&
-								// A maturing output for an HTLC claim will always be at the same
-								// index as the HTLC input. This is true pre-anchors, as there's
-								// only 1 input and 1 output. This is also true post-anchors,
-								// because we have a SIGHASH_SINGLE|ANYONECANPAY signature from our
-								// channel counterparty.
-								descriptor.outpoint.index as usize == input_idx
-					))
+				// A maturing output for an HTLC claim has the same index as its input.
+				// Pre-anchors claims have only one input and output, while anchors claims
+				// preserve this pairing through the counterparty's SIGHASH_SINGLE|ANYONECANPAY
+				// signature. Look up that input directly to check which HTLC it spends.
+				if event.transaction.as_ref()
+					.and_then(|tx| tx.input.get(descriptor.outpoint.index as usize))
+					.map(|inp| Some(inp.previous_output.txid) == confirmed_txid &&
+						inp.previous_output.vout == htlc_commitment_tx_output_idx)
 					.unwrap_or(false)
 				=> {
 					debug_assert!(holder_delayed_output_pending.is_none());
