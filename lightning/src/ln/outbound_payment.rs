@@ -2149,9 +2149,6 @@ impl OutboundPayments {
 					PaymentSendFailure::PartialFailure { ref results, .. }
 						if results.iter().all(|res| matches!(res, Err(APIError::MonitorUpdateInProgress))) =>
 					{
-						// The probe HTLC was added and will be sent once the monitor update
-						// completes, just like for `send_payment`. The probe is tracked and will
-						// result in a `ProbeSuccessful` or `ProbeFailed` event, so report it as sent.
 						Ok((payment_hash, payment_id))
 					},
 					PaymentSendFailure::PartialFailure { results, .. }
