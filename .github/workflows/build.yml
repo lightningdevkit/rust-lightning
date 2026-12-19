@@ -24,6 +24,11 @@ jobs:
       - name: Run externalized tests
         run: |
           cd ext-functional-test-demo
+          # Our workspace forbids the `unexpected_cfgs` lint. Version 0.3.26 added a
+          # `target_os = "qnx"` cfg to the code `inventory::submit!` expands to, which fails to
+          # compile on rustc versions that don't expect that value. Version 0.3.27 also added an
+          # `#[allow(unexpected_cfgs)]` to it, which fails to compile on all of them.
+          cargo update -p inventory --precise "0.3.25" --quiet
           cargo test --verbose --color always
           cargo test --verbose --color always --features test-broken
 
