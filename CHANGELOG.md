@@ -39,9 +39,9 @@
  * Peers which send a second `update_fee` before an earlier `update_fee` is
    fully committed no longer risk spurious force-closure (#5731).
  * A channel counterparty can no longer add HTLCs which take its balance below
-   its channel reserve while a feerate increase it sent is pending (#XXXX).
+   its channel reserve while a feerate increase it sent is pending (#5801).
  * A channel counterparty can no longer exceed our limits on the number and
-   total value of inbound HTLCs by delaying its `revoke_and_ack` (#XXXX).
+   total value of inbound HTLCs by delaying its `revoke_and_ack` (#5800).
  * `PeerManager` now limits message processing between `process_events` calls,
    limiting potential in-message-handler message queues (#5783, #5791).
 
@@ -53,9 +53,9 @@ accept channels from untrusted nodes, as well as several denial-of-service
 vulnerabilities for nodes with untrusted counterparties.
  * A malicious channel counterparty which broadcasts a revoked commitment
    transaction can no longer steal the value of HTLCs it offered us by
-   confirming its HTLC-timeout transactions with a preimage witness (#XXXX).
+   confirming its HTLC-timeout transactions with a preimage witness (#5802).
  * A malicious splice counterparty can no longer steal pending HTLC values or
-   cause LDK to panic by re-negotiating a previously-aborted splice (#XXXX).
+   cause LDK to panic by re-negotiating a previously-aborted splice (#5803).
  * A malicious channel counterparty can no longer burn channel value to fees by
    initiating a channel with a bogus feerate update when using the alpha async
    signing feature (#5785).
