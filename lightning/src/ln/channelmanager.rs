@@ -1838,7 +1838,12 @@ impl_ser_tlv_based_enum!(EventCompletionAction,
 	},
 	// Never written, but the macro requires every variant to be listed.
 	(2, AckMonitorEvent) => {
-		(1, event_src, required),
+		(1, event_src, (custom, MonitorEventSource,
+			|event_src: Option<MonitorEventSource>| event_src.ok_or(DecodeError::InvalidValue),
+			|us: &EventCompletionAction| {
+				debug_assert!(false);
+				us.monitor_event_source()
+			})),
 	}
 	{1, ReleasePaymentCompleteChannelMonitorUpdate} => (),
 );
