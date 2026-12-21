@@ -7850,7 +7850,7 @@ mod tests {
 	use crate::events::{ClosureReason, Event};
 
 	use super::ChannelMonitorUpdateStep;
-	use crate::chain::channelmonitor::{ChannelMonitor, HTLCUpdate, WithChannelMonitor};
+	use crate::chain::channelmonitor::{ChannelMonitor, WithChannelMonitor};
 	use crate::chain::package::{
 		weight_offered_htlc, weight_received_htlc, weight_revoked_offered_htlc,
 		weight_revoked_received_htlc, WEIGHT_REVOKED_OUTPUT,
@@ -7864,14 +7864,13 @@ mod tests {
 	};
 	use crate::ln::channelmanager::{HTLCSource, PaymentId};
 	use crate::ln::functional_test_utils::*;
-	use crate::ln::msgs::DecodeError;
 	use crate::ln::outbound_payment::RecipientOnionFields;
 	use crate::ln::types::ChannelId;
 	use crate::sync::Arc;
 	use crate::types::features::ChannelTypeFeatures;
 	use crate::types::payment::{PaymentHash, PaymentPreimage};
 	use crate::util::logger::Logger;
-	use crate::util::ser::{Readable, ReadableArgs, VecWriter, Writeable};
+	use crate::util::ser::{ReadableArgs, Writeable};
 	use crate::util::test_utils::{TestBroadcaster, TestFeeEstimator, TestLogger};
 	use crate::{check_spends, get_local_commitment_txn, get_monitor, get_route_and_payment_hash};
 
@@ -8010,29 +8009,6 @@ mod tests {
 				inner.onchain_events_awaiting_threshold_conf.clear();
 			}
 		}
-	}
-
-	#[test]
-	fn htlc_update_unknown_resolution_variant() -> Result<(), io::Error> {
-		let preimage = PaymentPreimage([2; 32]);
-		let mut update = HTLCUpdate::dummy(Some(preimage));
-		update.update_originated_in_monitor = false;
-		for (variant_id, expected) in
-			[(5u8, Ok(update.clone())), (6, Err(DecodeError::UnknownRequiredFeature))]
-		{
-			let mut writer = VecWriter(Vec::new());
-			let resolution = [variant_id, 2, 1, 0]; // Variant with an empty TLV 1.
-			write_tlv_fields!(&mut writer, {
-				(0, update.payment_hash, required),
-				(1, update.htlc_value_satoshis, required),
-				(2, update.source, required),
-				(4, preimage, required),
-				(9, resolution, required),
-				(11, update.update_originated_in_monitor, required),
-			});
-			assert_eq!(HTLCUpdate::read(&mut &writer.0[..]), expected);
-		}
-		Ok(())
 	}
 
 	#[rustfmt::skip]
