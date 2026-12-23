@@ -239,6 +239,11 @@ struct MonitorHolder<ChannelSigner: EcdsaChannelSigner> {
 	monitor: ChannelMonitor<ChannelSigner>,
 	/// The full set of pending monitor updates for this Channel.
 	///
+	/// Note that a freshly-created channel's initial persistence is tracked here as the pending
+	/// update with ID 0. While it is contained, re-persistence is skipped so that a persister
+	/// which deliberately returned [`ChannelMonitorUpdateStatus::InProgress`] to refuse a
+	/// conflicting monitor is respected, see [`ChainMonitor::update_monitor_with_chain_data`].
+	///
 	/// Note that this lock must be held from [`ChannelMonitor::update_monitor`] through to
 	/// [`Persist::update_persisted_channel`] to prevent a race where we call
 	/// [`Persist::update_persisted_channel`], the user returns a
@@ -599,22 +604,36 @@ where
 			// updates per-channel to be well-ordered so that users don't see a
 			// `ChannelMonitorUpdate` after a channel persist for a channel with the same
 			// `latest_update_id`.
-			let _pending_monitor_updates = monitor_state.pending_monitor_updates.lock().unwrap();
-			match self.persister.update_persisted_channel(monitor.persistence_key(), None, monitor)
-			{
-				ChannelMonitorUpdateStatus::Completed => {
-					log_trace!(logger, "Finished syncing Channel Monitor for block-data")
-				},
-				ChannelMonitorUpdateStatus::InProgress => {
-					log_trace!(
-						logger,
-						"Channel Monitor sync for channel {} in progress.",
-						log_funding_info!(monitor)
-					);
-				},
-				ChannelMonitorUpdateStatus::UnrecoverableError => {
-					return Err(());
-				},
+			let pending_monitor_updates = monitor_state.pending_monitor_updates.lock().unwrap();
+			// A persister may deliberately return `InProgress` from `persist_new_channel` to
+			// refuse a conflicting monitor. Respect that decision and do not re-persist the
+			// monitor until its initial persistence completes.
+			if pending_monitor_updates.contains(&0) {
+				log_trace!(
+					logger,
+					"Skipping chain-sync persistence of ChannelMonitor for channel {} as its initial persistence is still in flight.",
+					log_funding_info!(monitor)
+				);
+			} else {
+				match self.persister.update_persisted_channel(
+					monitor.persistence_key(),
+					None,
+					monitor,
+				) {
+					ChannelMonitorUpdateStatus::Completed => {
+						log_trace!(logger, "Finished syncing Channel Monitor for block-data")
+					},
+					ChannelMonitorUpdateStatus::InProgress => {
+						log_trace!(
+							logger,
+							"Channel Monitor sync for channel {} in progress.",
+							log_funding_info!(monitor)
+						);
+					},
+					ChannelMonitorUpdateStatus::UnrecoverableError => {
+						return Err(());
+					},
+				}
 			}
 		}
 
@@ -1014,11 +1033,21 @@ where
 				have_monitors_to_prune = true;
 			}
 			if needs_persistence {
-				self.persister.update_persisted_channel(
-					monitor_holder.monitor.persistence_key(),
-					None,
-					&monitor_holder.monitor,
-				);
+				let pending_monitor_updates =
+					monitor_holder.pending_monitor_updates.lock().unwrap();
+				if pending_monitor_updates.contains(&0) {
+					log_trace!(
+						logger,
+						"Skipping re-persistence of ChannelMonitor for channel {} as its initial persistence is still in flight.",
+						log_funding_info!(monitor_holder.monitor)
+					);
+				} else {
+					self.persister.update_persisted_channel(
+						monitor_holder.monitor.persistence_key(),
+						None,
+						&monitor_holder.monitor,
+					);
+				}
 			}
 		}
 		if have_monitors_to_prune {
@@ -1930,7 +1959,8 @@ mod tests {
 		expect_payment_claimed, expect_payment_path_successful, get_event_msg,
 		get_local_commitment_txn,
 	};
-	use bitcoin::{Block, Network};
+	use bitcoin::hashes::Hash;
+	use bitcoin::{Block, BlockHash, Network};
 
 	const CHAINSYNC_MONITOR_PARTITION_FACTOR: u32 = 5;
 
@@ -2161,6 +2191,55 @@ mod tests {
 			2,
 			chanmon_cfgs[0].persister.chain_sync_monitor_persistences.lock().unwrap().len()
 		);
+	}
+
+	#[test]
+	fn test_chain_sync_respects_refused_initial_persistence() {
+		let broadcaster = TestBroadcaster::new(Network::Testnet);
+		let fee_est = TestFeeEstimator::new(253);
+		let logger = TestLogger::new();
+		let persister = TestPersister::new();
+		let chain_source = TestChainSource::new(Network::Testnet);
+		let keys = TestKeysInterface::new(&[0; 32], Network::Testnet);
+		let chain_monitor = ChainMonitor::new(
+			Some(&chain_source),
+			&broadcaster,
+			&logger,
+			&fee_est,
+			&persister,
+			&keys,
+			keys.get_peer_storage_key(),
+			false,
+		);
+
+		let channel_id = ChannelId::from_bytes([42; 32]);
+		let monitor = crate::chain::channelmonitor::dummy_monitor(channel_id, |keys| {
+			TestChannelSigner::new(DynSigner::new(keys))
+		});
+		// Model a persister which deliberately refuses to persist a conflicting monitor.
+		persister.set_update_ret(ChannelMonitorUpdateStatus::InProgress);
+		assert_eq!(
+			chain_monitor.watch_channel(channel_id, monitor),
+			Ok(ChannelMonitorUpdateStatus::InProgress)
+		);
+
+		let partition_key = u32::from_be_bytes([
+			channel_id.0[0],
+			channel_id.0[1],
+			channel_id.0[2],
+			channel_id.0[3],
+		]);
+		let height = 200
+			+ (CHAINSYNC_MONITOR_PARTITION_FACTOR
+				- (200 + partition_key) % CHAINSYNC_MONITOR_PARTITION_FACTOR)
+				% CHAINSYNC_MONITOR_PARTITION_FACTOR;
+		let block = create_dummy_block(BlockHash::all_zeros(), 42, Vec::new());
+		chain_monitor.block_connected(&block, height);
+		assert!(persister.chain_sync_monitor_persistences.lock().unwrap().is_empty());
+
+		chain_monitor.channel_monitor_updated(channel_id, 0).unwrap();
+		chain_monitor.block_connected(&block, height);
+		assert_eq!(persister.chain_sync_monitor_persistences.lock().unwrap().len(), 1);
 	}
 
 	#[test]
