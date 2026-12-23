@@ -65,9 +65,6 @@ impl BlockLocator {
 	}
 
 	/// Returns a `BlockLocator` as identified by the given block hash and height.
-	///
-	/// This is not exported to bindings users directly as the bindings auto-generate an
-	/// equivalent `new`.
 	pub fn new(block_hash: BlockHash, height: u32) -> Self {
 		let previous_blocks = [None; ANTI_REORG_DELAY as usize * 2];
 		BlockLocator { block_hash, height, previous_blocks }

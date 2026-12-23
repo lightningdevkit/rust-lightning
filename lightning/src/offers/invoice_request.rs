@@ -96,12 +96,7 @@ use bitcoin::network::Network;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{self, Keypair, PublicKey, Secp256k1};
 
-#[cfg(not(c_bindings))]
 use crate::offers::invoice::InvoiceBuilder;
-#[cfg(c_bindings)]
-use crate::offers::invoice::{
-	InvoiceWithDerivedSigningPubkeyBuilder, InvoiceWithExplicitSigningPubkeyBuilder,
-};
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -115,9 +110,8 @@ pub(super) const IV_BYTES: &[u8; IV_LEN] = b"LDK Invreq ~~~~~";
 ///
 /// See [module-level documentation] for usage.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
-///
 /// [module-level documentation]: self
+#[derive(Clone)]
 pub struct InvoiceRequestBuilder<'a, 'b, T: secp256k1::Signing> {
 	offer: &'a Offer,
 	invoice_request: InvoiceRequestContentsWithoutPayerSigningPubkey,
@@ -125,24 +119,10 @@ pub struct InvoiceRequestBuilder<'a, 'b, T: secp256k1::Signing> {
 	secp_ctx: Option<&'b Secp256k1<T>>,
 }
 
-/// Builds an [`InvoiceRequest`] from an [`Offer`] for the "offer to be paid" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-pub struct InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b> {
-	offer: &'a Offer,
-	invoice_request: InvoiceRequestContentsWithoutPayerSigningPubkey,
-	payer_signing_pubkey: Option<PublicKey>,
-	secp_ctx: Option<&'b Secp256k1<secp256k1::All>>,
-}
-
 macro_rules! invoice_request_derived_payer_signing_pubkey_builder_methods {
 	(
 	$self: ident, $self_type: ty, $secp_context: ty
 ) => {
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		pub(super) fn deriving_signing_pubkey(
 			offer: &'a Offer, expanded_key: &ExpandedKey, nonce: Nonce,
 			secp_ctx: &'b Secp256k1<$secp_context>, payment_id: PaymentId,
@@ -161,8 +141,6 @@ macro_rules! invoice_request_derived_payer_signing_pubkey_builder_methods {
 		/// Builds a signed [`InvoiceRequest`] after checking for valid semantics.
 		pub fn build_and_sign($self: $self_type) -> Result<InvoiceRequest, Bolt12SemanticError> {
 			let (unsigned_invoice_request, keys, secp_ctx) = $self.build_with_checks()?;
-			#[cfg(c_bindings)]
-			let mut unsigned_invoice_request = unsigned_invoice_request;
 			debug_assert!(keys.is_some());
 
 			let secp_ctx = secp_ctx.unwrap();
@@ -180,7 +158,6 @@ macro_rules! invoice_request_derived_payer_signing_pubkey_builder_methods {
 macro_rules! invoice_request_builder_methods { (
 	$self: ident, $self_type: ty, $return_type: ty, $return_value: expr, $secp_context: ty $(, $self_mut: tt)?
 ) => {
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn create_contents(offer: &Offer, metadata: Metadata) -> InvoiceRequestContentsWithoutPayerSigningPubkey {
 		let offer = offer.contents.clone();
 		InvoiceRequestContentsWithoutPayerSigningPubkey {
@@ -255,7 +232,7 @@ macro_rules! invoice_request_builder_methods { (
 		$return_value
 	}
 
-	fn build_with_checks($($self_mut)* $self: $self_type) -> Result<
+	fn build_with_checks(mut $self) -> Result<
 		(UnsignedInvoiceRequest, Option<Keypair>, Option<&'b Secp256k1<$secp_context>>),
 		Bolt12SemanticError
 	> {
@@ -286,7 +263,7 @@ macro_rules! invoice_request_builder_methods { (
 		Ok($self.build_without_checks())
 	}
 
-	fn build_without_checks($($self_mut)* $self: $self_type) ->
+	fn build_without_checks(mut $self) ->
 		(UnsignedInvoiceRequest, Option<Keypair>, Option<&'b Secp256k1<$secp_context>>)
 	{
 		// Create the metadata for stateless verification of a Bolt12Invoice.
@@ -319,10 +296,7 @@ macro_rules! invoice_request_builder_methods { (
 		let payer_signing_pubkey = $self.payer_signing_pubkey.unwrap();
 
 		let invoice_request = InvoiceRequestContents {
-			#[cfg(not(c_bindings))]
 			inner: $self.invoice_request,
-			#[cfg(c_bindings)]
-			inner: $self.invoice_request.clone(),
 			payer_signing_pubkey,
 		};
 		let unsigned_invoice_request = UnsignedInvoiceRequest::new($self.offer, invoice_request);
@@ -335,59 +309,48 @@ macro_rules! invoice_request_builder_methods { (
 macro_rules! invoice_request_builder_test_methods { (
 	$self: ident, $self_type: ty, $return_type: ty, $return_value: expr $(, $self_mut: tt)?
 ) => {
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn payer_metadata($($self_mut)* $self: $self_type, metadata: Metadata) -> $return_type {
 		$self.invoice_request.payer = PayerContents(metadata);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn chain_unchecked($($self_mut)* $self: $self_type, network: Network) -> $return_type {
 		let chain = ChainHash::using_genesis_block(network);
 		$self.invoice_request.chain = Some(chain);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn amount_msats_unchecked($($self_mut)* $self: $self_type, amount_msats: u64) -> $return_type {
 		$self.invoice_request.amount_msats = Some(amount_msats);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn features_unchecked($($self_mut)* $self: $self_type, features: InvoiceRequestFeatures) -> $return_type {
 		$self.invoice_request.features = features;
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	fn quantity_unchecked($($self_mut)* $self: $self_type, quantity: u64) -> $return_type {
 		$self.invoice_request.quantity = Some(quantity);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn payer_signing_pubkey($($self_mut)* $self: $self_type, signing_pubkey: PublicKey) -> $return_type {
 		$self.payer_signing_pubkey = Some(signing_pubkey);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn experimental_bar($($self_mut)* $self: $self_type, experimental_bar: u64) -> $return_type {
 		$self.invoice_request.experimental_bar = Some(experimental_bar);
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn build_unchecked($self: $self_type) -> UnsignedInvoiceRequest {
 		$self.build_without_checks().0
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn build_unchecked_and_sign($self: $self_type) -> InvoiceRequest {
 		let (unsigned_invoice_request, keys, secp_ctx) = $self.build_without_checks();
-		#[cfg(c_bindings)]
-		let mut unsigned_invoice_request = unsigned_invoice_request;
 		debug_assert!(keys.is_some());
 
 		let secp_ctx = secp_ctx.unwrap();
@@ -406,35 +369,6 @@ impl<'a, 'b, T: secp256k1::Signing> InvoiceRequestBuilder<'a, 'b, T> {
 
 	#[cfg(test)]
 	invoice_request_builder_test_methods!(self, Self, Self, self, mut);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a, 'b> InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b> {
-	invoice_request_derived_payer_signing_pubkey_builder_methods!(self, &mut Self, secp256k1::All);
-	invoice_request_builder_methods!(self, &mut Self, (), (), secp256k1::All);
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a, 'b> InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b> {
-	invoice_request_derived_payer_signing_pubkey_builder_methods!(self, &mut Self, secp256k1::All);
-	invoice_request_builder_methods!(self, &mut Self, &mut Self, self, secp256k1::All);
-	invoice_request_builder_test_methods!(self, &mut Self, &mut Self, self);
-}
-
-#[cfg(c_bindings)]
-impl<'a, 'b> From<InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b>>
-	for InvoiceRequestBuilder<'a, 'b, secp256k1::All>
-{
-	fn from(builder: InvoiceRequestWithDerivedPayerSigningPubkeyBuilder<'a, 'b>) -> Self {
-		let InvoiceRequestWithDerivedPayerSigningPubkeyBuilder {
-			offer,
-			invoice_request,
-			payer_signing_pubkey,
-			secp_ctx,
-		} = builder;
-
-		Self { offer, invoice_request, payer_signing_pubkey, secp_ctx }
-	}
 }
 
 /// A semantically valid [`InvoiceRequest`] that hasn't been signed.
@@ -545,27 +479,15 @@ macro_rules! unsigned_invoice_request_sign_method { (
 		$self.bytes.extend_from_slice(&$self.experimental_bytes);
 
 		Ok(InvoiceRequest {
-			#[cfg(not(c_bindings))]
 			bytes: $self.bytes,
-			#[cfg(c_bindings)]
-			bytes: $self.bytes.clone(),
-			#[cfg(not(c_bindings))]
 			contents: $self.contents,
-			#[cfg(c_bindings)]
-			contents: $self.contents.clone(),
 			signature,
 		})
 	}
 } }
 
-#[cfg(not(c_bindings))]
 impl UnsignedInvoiceRequest {
 	unsigned_invoice_request_sign_method!(self, Self, mut);
-}
-
-#[cfg(c_bindings)]
-impl UnsignedInvoiceRequest {
-	unsigned_invoice_request_sign_method!(self, &mut Self);
 }
 
 impl AsRef<TaggedHash> for UnsignedInvoiceRequest {
@@ -843,23 +765,14 @@ macro_rules! invoice_request_verify_method {
 	/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
 	#[rustfmt::skip]
 	pub fn verify_using_metadata<
-		#[cfg(not(c_bindings))]
 		T: secp256k1::Signing
 	>(
 		$self: $self_type, key: &ExpandedKey,
-		#[cfg(not(c_bindings))]
 		secp_ctx: &Secp256k1<T>,
-		#[cfg(c_bindings)]
-		secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Result<InvoiceRequestVerifiedFromOffer, ()> {
 		let (offer_id, keys) =
 			$self.contents.inner.offer.verify_using_metadata(&$self.bytes, key, secp_ctx)?;
-		let inner = {
-			#[cfg(not(c_bindings))]
-			{ $self }
-			#[cfg(c_bindings)]
-			{ $self.clone() }
-		};
+		let inner = $self;
 
 		let verified = match keys {
 			None => InvoiceRequestVerifiedFromOffer::ExplicitKeys(VerifiedInvoiceRequest {
@@ -886,25 +799,16 @@ macro_rules! invoice_request_verify_method {
 	/// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
 	#[rustfmt::skip]
 	pub fn verify_using_recipient_data<
-		#[cfg(not(c_bindings))]
 		T: secp256k1::Signing
 	>(
 		$self: $self_type, nonce: Nonce, key: &ExpandedKey,
-		#[cfg(not(c_bindings))]
 		secp_ctx: &Secp256k1<T>,
-		#[cfg(c_bindings)]
-		secp_ctx: &Secp256k1<secp256k1::All>,
 	) -> Result<InvoiceRequestVerifiedFromOffer, ()> {
 		let (offer_id, keys) = $self.contents.inner.offer.verify_using_recipient_data(
 			&$self.bytes, nonce, key, secp_ctx
 		)?;
 
-		let inner = {
-			#[cfg(not(c_bindings))]
-			{ $self }
-			#[cfg(c_bindings)]
-			{ $self.clone() }
-		};
+		let inner = $self;
 
 		let verified = match keys {
 			None => InvoiceRequestVerifiedFromOffer::ExplicitKeys(VerifiedInvoiceRequest {
@@ -924,7 +828,6 @@ macro_rules! invoice_request_verify_method {
 	};
 }
 
-#[cfg(not(c_bindings))]
 impl InvoiceRequest {
 	offer_accessors!(self, self.contents.inner.offer);
 	invoice_request_accessors!(self, self.contents);
@@ -934,23 +837,6 @@ impl InvoiceRequest {
 		InvoiceBuilder<'_, ExplicitSigningPubkey>
 	);
 	invoice_request_verify_method!(self, Self);
-
-	#[allow(unused)] // TODO: remove this once we remove the `async_payments` cfg flag
-	pub(super) fn bytes(&self) -> &Vec<u8> {
-		&self.bytes
-	}
-}
-
-#[cfg(c_bindings)]
-impl InvoiceRequest {
-	offer_accessors!(self, self.contents.inner.offer);
-	invoice_request_accessors!(self, self.contents);
-	invoice_request_respond_with_explicit_signing_pubkey_methods!(
-		self,
-		self,
-		InvoiceWithExplicitSigningPubkeyBuilder
-	);
-	invoice_request_verify_method!(self, &Self);
 
 	#[allow(unused)] // TODO: remove this once we remove the `async_payments` cfg flag
 	pub(super) fn bytes(&self) -> &Vec<u8> {
@@ -1073,17 +959,10 @@ impl VerifiedInvoiceRequest<DerivedSigningPubkey> {
 	invoice_request_accessors!(self, self.inner.contents);
 	fields_accessor!(self, self.inner.contents);
 
-	#[cfg(not(c_bindings))]
 	invoice_request_respond_with_derived_signing_pubkey_methods!(
 		self,
 		self.inner,
 		InvoiceBuilder<'_, DerivedSigningPubkey>
-	);
-	#[cfg(c_bindings)]
-	invoice_request_respond_with_derived_signing_pubkey_methods!(
-		self,
-		self.inner,
-		InvoiceWithDerivedSigningPubkeyBuilder
 	);
 }
 
@@ -1092,17 +971,10 @@ impl VerifiedInvoiceRequest<ExplicitSigningPubkey> {
 	invoice_request_accessors!(self, self.inner.contents);
 	fields_accessor!(self, self.inner.contents);
 
-	#[cfg(not(c_bindings))]
 	invoice_request_respond_with_explicit_signing_pubkey_methods!(
 		self,
 		self.inner,
 		InvoiceBuilder<'_, ExplicitSigningPubkey>
-	);
-	#[cfg(c_bindings)]
-	invoice_request_respond_with_explicit_signing_pubkey_methods!(
-		self,
-		self.inner,
-		InvoiceWithExplicitSigningPubkeyBuilder
 	);
 }
 
@@ -1568,10 +1440,7 @@ mod tests {
 	use crate::offers::invoice_request::string_truncate_safe;
 	use crate::offers::merkle::{self, SignatureTlvStreamRef, TaggedHash, TlvStream};
 	use crate::offers::nonce::Nonce;
-	#[cfg(not(c_bindings))]
 	use crate::offers::offer::OfferBuilder;
-	#[cfg(c_bindings)]
-	use crate::offers::offer::OfferWithExplicitMetadataBuilder as OfferBuilder;
 	use crate::offers::offer::{
 		Amount, CurrencyCode, ExperimentalOfferTlvStreamRef, OfferTlvStreamRef, Quantity,
 	};
@@ -3110,8 +2979,6 @@ mod tests {
 		let secp_ctx = Secp256k1::new();
 		let payment_id = PaymentId([1; 32]);
 
-		#[cfg(c_bindings)]
-		use crate::offers::offer::OfferWithDerivedMetadataBuilder as OfferBuilder;
 		let offer = OfferBuilder::deriving_signing_pubkey(node_id, &expanded_key, nonce, &secp_ctx)
 			.chain(Network::Testnet)
 			.amount_msats(1000)

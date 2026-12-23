@@ -348,8 +348,6 @@ impl<G: Deref<Target = NetworkGraph<L>>, U: UtxoLookup, L: Logger> P2PGossipSync
 
 	/// Gets a reference to the underlying [`NetworkGraph`] which was provided in
 	/// [`P2PGossipSync::new`].
-	///
-	/// This is not exported to bindings users as bindings don't support a reference-to-a-reference yet
 	pub fn network_graph(&self) -> &G {
 		&self.network_graph
 	}
@@ -2695,7 +2693,8 @@ impl<L: Logger> NetworkGraph<L> {
 impl ReadOnlyNetworkGraph<'_> {
 	/// Returns all known valid channels' short ids along with announced channel info.
 	///
-	/// This is not exported to bindings users because we don't want to return lifetime'd references
+	/// This is not exported to bindings users as bindings provide alternate accessors rather than
+	/// exposing maps directly.
 	pub fn channels(&self) -> &IndexedMap<u64, ChannelInfo> {
 		&*self.channels
 	}
@@ -2713,7 +2712,8 @@ impl ReadOnlyNetworkGraph<'_> {
 
 	/// Returns all known nodes' public keys along with announced node info.
 	///
-	/// This is not exported to bindings users because we don't want to return lifetime'd references
+	/// This is not exported to bindings users as bindings provide alternate accessors rather than
+	/// exposing maps directly.
 	pub fn nodes(&self) -> &IndexedMap<NodeId, NodeInfo> {
 		&*self.nodes
 	}

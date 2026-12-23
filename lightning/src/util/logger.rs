@@ -142,7 +142,7 @@ pub struct Record<$($args)?> {
 impl<$($args)?> Record<$($args)?> {
 	/// Returns a new Record.
 	///
-	/// This is not exported to bindings users as fmt can't be used in C
+	/// This is not exported to bindings users as `fmt::Arguments` can only be built in Rust.
 	#[inline]
 	pub fn new<$($nonstruct_args)?>(
 		level: Level, args: fmt::Arguments<'a>, module_path: &'static str, file: &'static str,
@@ -351,7 +351,7 @@ impl<'a, L: Logger> WithContext<'a, L> {
 
 /// Wrapper for logging a [`PublicKey`] in hex format.
 ///
-/// This is not exported to bindings users as fmt can't be used in C
+/// This is not exported to bindings users as it only serves Rust's `fmt` machinery.
 #[doc(hidden)]
 pub struct DebugPubKey<'a>(pub &'a PublicKey);
 impl<'a> core::fmt::Display for DebugPubKey<'a> {
@@ -365,7 +365,7 @@ impl<'a> core::fmt::Display for DebugPubKey<'a> {
 
 /// Wrapper for logging byte slices in hex format.
 ///
-/// This is not exported to bindings users as fmt can't be used in C
+/// This is not exported to bindings users as it only serves Rust's `fmt` machinery.
 #[doc(hidden)]
 pub struct DebugBytes<'a>(pub &'a [u8]);
 impl<'a> core::fmt::Display for DebugBytes<'a> {
@@ -379,7 +379,7 @@ impl<'a> core::fmt::Display for DebugBytes<'a> {
 
 /// Wrapper for logging `Iterator`s.
 ///
-/// This is not exported to bindings users as fmt can't be used in C
+/// This is not exported to bindings users as it only serves Rust's `fmt` machinery.
 #[doc(hidden)]
 pub struct DebugIter<T: fmt::Display, I: core::iter::Iterator<Item = T> + Clone>(pub I);
 impl<T: fmt::Display, I: core::iter::Iterator<Item = T> + Clone> fmt::Display for DebugIter<T, I> {

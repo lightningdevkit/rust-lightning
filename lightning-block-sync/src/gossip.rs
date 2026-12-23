@@ -8,9 +8,10 @@ use bitcoin::constants::ChainHash;
 use bitcoin::hash_types::{BlockHash, Txid};
 use bitcoin::transaction::{OutPoint, TxOut};
 
-use lightning::routing::utxo::{UtxoFuture, UtxoLookup, UtxoLookupError, UtxoResult};
+use lightning::routing::utxo::{
+	UtxoCompletionNotifier, UtxoFuture, UtxoLookup, UtxoLookupError, UtxoResult,
+};
 use lightning::util::native_async::FutureSpawner;
-use lightning::util::wakers::Notifier;
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -181,7 +182,9 @@ impl<S: FutureSpawner, Blocks: Deref + Send + Sync + Clone> UtxoLookup for Gossi
 where
 	Blocks::Target: UtxoSource,
 {
-	fn get_utxo(&self, _chain_hash: &ChainHash, scid: u64, notifier: Arc<Notifier>) -> UtxoResult {
+	fn get_utxo(
+		&self, _chain_hash: &ChainHash, scid: u64, notifier: UtxoCompletionNotifier,
+	) -> UtxoResult {
 		let res = UtxoFuture::new(notifier);
 		let fut = res.clone();
 		let source = self.source.clone();

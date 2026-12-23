@@ -1475,6 +1475,9 @@ pub struct FundingBuilder(FundingBuilderInner<NoCoinSelectionSource>);
 /// Created by [`FundingBuilder::with_coin_selection_source`]. The attached wallet is only used
 /// if the request cannot be satisfied by reusing a prior contribution, by using only manually
 /// selected inputs, or by building a pure splice-out directly.
+///
+/// This is not exported to bindings users as async is only supported in Rust, see
+/// [`SyncFundingBuilder`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsyncFundingBuilder<W>(FundingBuilderInner<AsyncCoinSelectionSource<W>>);
 
@@ -1751,6 +1754,9 @@ impl FundingBuilder {
 	/// The wallet is only consulted if [`AsyncFundingBuilder::build`] cannot satisfy the request by
 	/// reusing a prior contribution, by using only manually selected inputs, or by constructing a
 	/// pure splice-out directly.
+	///
+	/// This is not exported to bindings users as async is only supported in Rust, see
+	/// [`Self::with_coin_selection_source_sync`] instead.
 	pub fn with_coin_selection_source<W: CoinSelectionSource + MaybeSend>(
 		self, wallet: W,
 	) -> AsyncFundingBuilder<W> {

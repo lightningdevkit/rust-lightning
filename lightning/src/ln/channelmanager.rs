@@ -101,9 +101,9 @@ use crate::offers::invoice::{Bolt12Invoice, UnsignedBolt12Invoice};
 use crate::offers::invoice_error::InvoiceError;
 use crate::offers::invoice_request::{InvoiceRequest, InvoiceRequestVerifiedFromOffer};
 use crate::offers::nonce::Nonce;
-use crate::offers::offer::{Offer, OfferFromHrn};
+use crate::offers::offer::{DerivedMetadata, Offer, OfferBuilder, OfferFromHrn};
 use crate::offers::parse::Bolt12SemanticError;
-use crate::offers::refund::Refund;
+use crate::offers::refund::{Refund, RefundBuilder};
 use crate::offers::static_invoice::StaticInvoice;
 use crate::onion_message::async_payments::{
 	AsyncPaymentsMessage, AsyncPaymentsMessageHandler, HeldHtlcAvailable, OfferPaths,
@@ -144,15 +144,8 @@ use crate::util::wakers::{Future, Notifier};
 #[cfg(test)]
 use crate::blinded_path::payment::BlindedPaymentPath;
 
-#[cfg(c_bindings)]
-use {
-	crate::offers::offer::OfferWithDerivedMetadataBuilder,
-	crate::offers::refund::RefundMaybeWithDerivedMetadataBuilder,
-};
 #[cfg(not(c_bindings))]
 use {
-	crate::offers::offer::{DerivedMetadata, OfferBuilder},
-	crate::offers::refund::RefundBuilder,
 	crate::onion_message::messenger::DefaultMessageRouter,
 	crate::routing::gossip::NetworkGraph,
 	crate::routing::router::DefaultRouter,
@@ -2780,10 +2773,6 @@ impl<
 /// # let channel_manager = channel_manager.get_cm();
 /// let offer = channel_manager
 ///     .create_offer_builder()?
-/// # ;
-/// # // Needed for compiling for c_bindings
-/// # let builder: lightning::offers::offer::OfferBuilder<_, _> = offer.into();
-/// # let offer = builder
 ///     .description("coffee".to_string())
 ///     .amount_msats(10_000_000)
 ///     .build()?;
@@ -2889,10 +2878,6 @@ impl<
 ///     .create_refund_builder(
 ///         amount_msats, absolute_expiry, payment_id, retry, route_params_config
 ///     )?
-/// # ;
-/// # // Needed for compiling for c_bindings
-/// # let builder: lightning::offers::refund::RefundBuilder<_> = refund.into();
-/// # let refund = builder
 ///     .description("coffee".to_string())
 ///     .payer_note("refund for order 1234".to_string())
 ///     .build()?;
@@ -15759,7 +15744,7 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 			&$self.entropy_source, $self.get_peers_for_blinded_path()
 		)?;
 
-		Ok(builder.into())
+		Ok(builder)
 	}
 
 	/// Same as [`Self::create_offer_builder`], but allows specifying a custom [`MessageRouter`]
@@ -15781,7 +15766,7 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 			router, &$self.entropy_source, $self.get_peers_for_blinded_path()
 		)?;
 
-		Ok(builder.into())
+		Ok(builder)
 	}
 
 	/// Creates an [`OfferBuilder`] such that the [`Offer`] it builds is recognized by any
@@ -15822,7 +15807,7 @@ macro_rules! create_offer_builder { ($self: ident, $builder: ty) => {
 			&$self.entropy_source, peers, path_count_limit
 		)?;
 
-		Ok(builder.into())
+		Ok(builder)
 	}
 } }
 
@@ -15891,7 +15876,7 @@ macro_rules! create_refund_builder { ($self: ident, $builder: ty) => {
 			)
 			.map_err(|_| Bolt12SemanticError::DuplicatePaymentId)?;
 
-		Ok(builder.into())
+		Ok(builder)
 	}
 
 	/// Same as [`Self::create_refund_builder`], but allows specifying a custom [`MessageRouter`]
@@ -15932,7 +15917,7 @@ macro_rules! create_refund_builder { ($self: ident, $builder: ty) => {
 			)
 			.map_err(|_| Bolt12SemanticError::DuplicatePaymentId)?;
 
-		Ok(builder.into())
+		Ok(builder)
 	}
 } }
 
@@ -15948,15 +15933,8 @@ impl<
 		L: Logger,
 	> ChannelManager<M, T, ES, NS, SP, F, R, MR, L>
 {
-	#[cfg(not(c_bindings))]
 	create_offer_builder!(self, OfferBuilder<'_, DerivedMetadata, secp256k1::All>);
-	#[cfg(not(c_bindings))]
 	create_refund_builder!(self, RefundBuilder<'_, secp256k1::All>);
-
-	#[cfg(c_bindings)]
-	create_offer_builder!(self, OfferWithDerivedMetadataBuilder);
-	#[cfg(c_bindings)]
-	create_refund_builder!(self, RefundMaybeWithDerivedMetadataBuilder);
 
 	/// Retrieve an [`Offer`] for receiving async payments as an often-offline recipient. Will only
 	/// return an offer if [`Self::set_paths_to_static_invoice_server`] was called and we succeeded in
@@ -18586,8 +18564,6 @@ impl<
 									.build()
 									.map_err(InvoiceError::from)
 									.and_then(|invoice| {
-										#[cfg(c_bindings)]
-										let mut invoice = invoice;
 										invoice
 											.sign(|invoice: &UnsignedBolt12Invoice| self.node_signer.sign_bolt12_invoice(invoice))
 											.map_err(InvoiceError::from)
@@ -21740,8 +21716,11 @@ impl<
 			secp_ctx.clone(),
 			args.message_router,
 			args.logger.clone(),
-		)
-		.with_async_payments_offers_cache(async_receive_offer_cache);
+		);
+		#[cfg(not(c_bindings))]
+		let flow = flow.with_async_payments_offers_cache(async_receive_offer_cache);
+		#[cfg(c_bindings)]
+		flow.with_async_payments_offers_cache(async_receive_offer_cache);
 
 		let channel_manager = ChannelManager {
 			chain_hash,

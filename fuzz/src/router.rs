@@ -26,12 +26,13 @@ use lightning::routing::router::{
 use lightning::routing::scoring::{
 	ProbabilisticScorer, ProbabilisticScoringDecayParameters, ProbabilisticScoringFeeParameters,
 };
-use lightning::routing::utxo::{UtxoFuture, UtxoLookup, UtxoLookupError, UtxoResult};
+use lightning::routing::utxo::{
+	UtxoCompletionNotifier, UtxoFuture, UtxoLookup, UtxoLookupError, UtxoResult,
+};
 use lightning::types::features::{BlindedHopFeatures, Bolt12InvoiceFeatures};
 use lightning::util::config::UserConfig;
 use lightning::util::hash_tables::*;
 use lightning::util::ser::LengthReadable;
-use lightning::util::wakers::Notifier;
 
 use bitcoin::hashes::Hash;
 use bitcoin::network::Network;
@@ -93,7 +94,9 @@ struct FuzzChainSource {
 	input: Arc<InputData>,
 }
 impl UtxoLookup for FuzzChainSource {
-	fn get_utxo(&self, _chain_hash: &ChainHash, _scid: u64, notifier: Arc<Notifier>) -> UtxoResult {
+	fn get_utxo(
+		&self, _chain_hash: &ChainHash, _scid: u64, notifier: UtxoCompletionNotifier,
+	) -> UtxoResult {
 		let input_slice = self.input.get_slice(2);
 		if input_slice.is_none() {
 			return UtxoResult::Sync(Err(UtxoLookupError::UnknownTx));

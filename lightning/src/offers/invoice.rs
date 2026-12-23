@@ -177,63 +177,33 @@ pub const SIGNATURE_TAG: &'static str = concat!("lightning", "invoice", "signatu
 ///
 /// See [module-level documentation] for usage.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
-///
 /// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
 /// [`Refund`]: crate::offers::refund::Refund
 /// [module-level documentation]: self
+#[derive(Clone)]
 pub struct InvoiceBuilder<'a, S: SigningPubkeyStrategy> {
 	invreq_bytes: &'a Vec<u8>,
 	invoice: InvoiceContents,
 	signing_pubkey_strategy: S,
 }
 
-/// Builds a [`Bolt12Invoice`] from either:
-/// - an [`InvoiceRequest`] for the "offer to be paid" flow or
-/// - a [`Refund`] for the "offer for money" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
-/// [`Refund`]: crate::offers::refund::Refund
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-pub struct InvoiceWithExplicitSigningPubkeyBuilder<'a> {
-	invreq_bytes: &'a Vec<u8>,
-	invoice: InvoiceContents,
-	signing_pubkey_strategy: ExplicitSigningPubkey,
-}
-
-/// Builds a [`Bolt12Invoice`] from either:
-/// - an [`InvoiceRequest`] for the "offer to be paid" flow or
-/// - a [`Refund`] for the "offer for money" flow.
-///
-/// See [module-level documentation] for usage.
-///
-/// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
-/// [`Refund`]: crate::offers::refund::Refund
-/// [module-level documentation]: self
-#[cfg(c_bindings)]
-pub struct InvoiceWithDerivedSigningPubkeyBuilder<'a> {
-	invreq_bytes: &'a Vec<u8>,
-	invoice: InvoiceContents,
-	signing_pubkey_strategy: DerivedSigningPubkey,
-}
-
 /// Indicates how [`Bolt12Invoice::signing_pubkey`] was set.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 pub trait SigningPubkeyStrategy {}
 
 /// [`Bolt12Invoice::signing_pubkey`] was explicitly set.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 #[derive(Clone)]
 pub struct ExplicitSigningPubkey {}
 
 /// [`Bolt12Invoice::signing_pubkey`] was derived.
 ///
-/// This is not exported to bindings users as builder patterns don't map outside of move semantics.
+/// This is not exported to bindings users as type-state markers are only meaningful as type
+/// parameters.
 #[derive(Clone)]
 pub struct DerivedSigningPubkey(pub(super) Keypair);
 
@@ -242,7 +212,6 @@ impl SigningPubkeyStrategy for DerivedSigningPubkey {}
 
 macro_rules! invoice_explicit_signing_pubkey_builder_methods {
 	($self: ident, $self_type: ty) => {
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		pub(super) fn for_offer(
 			invoice_request: &'a InvoiceRequest, payment_paths: Vec<BlindedPaymentPath>,
 			created_at: Duration, payment_hash: PaymentHash, signing_pubkey: PublicKey,
@@ -262,7 +231,6 @@ macro_rules! invoice_explicit_signing_pubkey_builder_methods {
 			Self::new(&invoice_request.bytes, contents, ExplicitSigningPubkey {})
 		}
 
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		pub(super) fn for_refund(
 			refund: &'a Refund, payment_paths: Vec<BlindedPaymentPath>, created_at: Duration,
 			payment_hash: PaymentHash, signing_pubkey: PublicKey,
@@ -300,21 +268,13 @@ macro_rules! invoice_explicit_signing_pubkey_builder_methods {
 			}
 
 			let Self { invreq_bytes, invoice, .. } = $self;
-			#[cfg(not(c_bindings))]
-			{
-				Ok(UnsignedBolt12Invoice::new(invreq_bytes, invoice))
-			}
-			#[cfg(c_bindings)]
-			{
-				Ok(UnsignedBolt12Invoice::new(invreq_bytes, invoice.clone()))
-			}
+			Ok(UnsignedBolt12Invoice::new(invreq_bytes, invoice))
 		}
 	};
 }
 
 macro_rules! invoice_derived_signing_pubkey_builder_methods {
 	($self: ident, $self_type: ty) => {
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		pub(super) fn for_offer_using_keys(
 			invoice_request: &'a InvoiceRequest, payment_paths: Vec<BlindedPaymentPath>,
 			created_at: Duration, payment_hash: PaymentHash, keys: Keypair,
@@ -335,7 +295,6 @@ macro_rules! invoice_derived_signing_pubkey_builder_methods {
 			Self::new(&invoice_request.bytes, contents, DerivedSigningPubkey(keys))
 		}
 
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		pub(super) fn for_refund_using_keys(
 			refund: &'a Refund, payment_paths: Vec<BlindedPaymentPath>, created_at: Duration,
 			payment_hash: PaymentHash, keys: Keypair,
@@ -376,10 +335,7 @@ macro_rules! invoice_derived_signing_pubkey_builder_methods {
 
 			let Self { invreq_bytes, invoice, signing_pubkey_strategy: DerivedSigningPubkey(keys) } =
 				$self;
-			#[cfg(not(c_bindings))]
 			let unsigned_invoice = UnsignedBolt12Invoice::new(invreq_bytes, invoice);
-			#[cfg(c_bindings)]
-			let mut unsigned_invoice = UnsignedBolt12Invoice::new(invreq_bytes, invoice.clone());
 
 			let invoice = unsigned_invoice
 				.sign(|message: &UnsignedBolt12Invoice| {
@@ -410,7 +366,6 @@ macro_rules! invoice_builder_methods {
 			}
 		}
 
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		fn fields(
 			payment_paths: Vec<BlindedPaymentPath>, created_at: Duration,
 			payment_hash: PaymentHash, amount_msats: u64, signing_pubkey: PublicKey,
@@ -429,7 +384,6 @@ macro_rules! invoice_builder_methods {
 			}
 		}
 
-		#[cfg_attr(c_bindings, allow(dead_code))]
 		fn new(
 			invreq_bytes: &'a Vec<u8>, contents: InvoiceContents,
 			signing_pubkey_strategy: $type_param,
@@ -448,7 +402,6 @@ macro_rules! invoice_builder_methods_test { (
 	$self: ident, $self_type: ty, $return_type: ty, $return_value: expr
 	$(, $self_mut: tt)?
 ) => {
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(crate) fn amount_msats_unchecked(
 		$($self_mut)* $self: $self_type, amount_msats: u64,
 	) -> $return_type {
@@ -481,108 +434,6 @@ impl<'a, S: SigningPubkeyStrategy> InvoiceBuilder<'a, S> {
 	invoice_builder_methods_test!(self, Self, Self, self, mut);
 	#[cfg(test)]
 	invoice_builder_methods_test_common!(self, Self, self.invoice.fields_mut(), Self, self, mut);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a> InvoiceWithExplicitSigningPubkeyBuilder<'a> {
-	invoice_explicit_signing_pubkey_builder_methods!(self, &mut Self);
-	invoice_builder_methods!(self, &mut Self, (), (), ExplicitSigningPubkey);
-	invoice_builder_methods_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		(),
-		(),
-		Bolt12Invoice
-	);
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a> InvoiceWithExplicitSigningPubkeyBuilder<'a> {
-	invoice_explicit_signing_pubkey_builder_methods!(self, &mut Self);
-	invoice_builder_methods!(self, &mut Self, &mut Self, self, ExplicitSigningPubkey);
-	invoice_builder_methods_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		&mut Self,
-		self,
-		Bolt12Invoice
-	);
-	invoice_builder_methods_test!(self, &mut Self, &mut Self, self);
-	invoice_builder_methods_test_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		&mut Self,
-		self
-	);
-}
-
-#[cfg(all(c_bindings, not(test)))]
-impl<'a> InvoiceWithDerivedSigningPubkeyBuilder<'a> {
-	invoice_derived_signing_pubkey_builder_methods!(self, &mut Self);
-	invoice_builder_methods!(self, &mut Self, (), (), DerivedSigningPubkey);
-	invoice_builder_methods_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		(),
-		(),
-		Bolt12Invoice
-	);
-}
-
-#[cfg(all(c_bindings, test))]
-impl<'a> InvoiceWithDerivedSigningPubkeyBuilder<'a> {
-	invoice_derived_signing_pubkey_builder_methods!(self, &mut Self);
-	invoice_builder_methods!(self, &mut Self, &mut Self, self, DerivedSigningPubkey);
-	invoice_builder_methods_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		&mut Self,
-		self,
-		Bolt12Invoice
-	);
-	invoice_builder_methods_test!(self, &mut Self, &mut Self, self);
-	invoice_builder_methods_test_common!(
-		self,
-		&mut Self,
-		self.invoice.fields_mut(),
-		&mut Self,
-		self
-	);
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<InvoiceWithExplicitSigningPubkeyBuilder<'a>>
-	for InvoiceBuilder<'a, ExplicitSigningPubkey>
-{
-	fn from(builder: InvoiceWithExplicitSigningPubkeyBuilder<'a>) -> Self {
-		let InvoiceWithExplicitSigningPubkeyBuilder {
-			invreq_bytes,
-			invoice,
-			signing_pubkey_strategy,
-		} = builder;
-
-		Self { invreq_bytes, invoice, signing_pubkey_strategy }
-	}
-}
-
-#[cfg(c_bindings)]
-impl<'a> From<InvoiceWithDerivedSigningPubkeyBuilder<'a>>
-	for InvoiceBuilder<'a, DerivedSigningPubkey>
-{
-	fn from(builder: InvoiceWithDerivedSigningPubkeyBuilder<'a>) -> Self {
-		let InvoiceWithDerivedSigningPubkeyBuilder {
-			invreq_bytes,
-			invoice,
-			signing_pubkey_strategy,
-		} = builder;
-
-		Self { invreq_bytes, invoice, signing_pubkey_strategy }
-	}
 }
 
 /// A semantically valid [`Bolt12Invoice`] that hasn't been signed.
@@ -696,32 +547,17 @@ macro_rules! unsigned_invoice_sign_method { ($self: ident, $self_type: ty $(, $s
 		};
 
 		Ok(Bolt12Invoice {
-			#[cfg(not(c_bindings))]
 			bytes: $self.bytes,
-			#[cfg(c_bindings)]
-			bytes: $self.bytes.clone(),
-			#[cfg(not(c_bindings))]
 			contents: $self.contents,
-			#[cfg(c_bindings)]
-			contents: $self.contents.clone(),
 			signature,
-			#[cfg(not(c_bindings))]
 			tagged_hash: $self.tagged_hash,
-			#[cfg(c_bindings)]
-			tagged_hash: $self.tagged_hash.clone(),
 			offer_id,
 		})
 	}
 } }
 
-#[cfg(not(c_bindings))]
 impl UnsignedBolt12Invoice {
 	unsigned_invoice_sign_method!(self, Self, mut);
-}
-
-#[cfg(c_bindings)]
-impl UnsignedBolt12Invoice {
-	unsigned_invoice_sign_method!(self, &mut Self);
 }
 
 impl AsRef<TaggedHash> for UnsignedBolt12Invoice {
@@ -1959,13 +1795,7 @@ mod tests {
 	use crate::types::features::{Bolt12InvoiceFeatures, InvoiceRequestFeatures, OfferFeatures};
 	use crate::types::string::PrintableString;
 	use crate::util::ser::{BigSize, Iterable, LengthReadable, Writeable};
-	#[cfg(not(c_bindings))]
 	use {crate::offers::offer::OfferBuilder, crate::offers::refund::RefundBuilder};
-	#[cfg(c_bindings)]
-	use {
-		crate::offers::offer::OfferWithExplicitMetadataBuilder as OfferBuilder,
-		crate::offers::refund::RefundMaybeWithDerivedMetadataBuilder as RefundBuilder,
-	};
 
 	trait ToBytes {
 		fn to_bytes(&self) -> Vec<u8>;
@@ -2051,8 +1881,6 @@ mod tests {
 			},
 		}
 
-		#[cfg(c_bindings)]
-		let mut unsigned_invoice = unsigned_invoice;
 		let invoice = unsigned_invoice.sign(recipient_sign).unwrap();
 
 		let mut buffer = Vec::new();
@@ -2348,8 +2176,6 @@ mod tests {
 			],
 		);
 
-		#[cfg(c_bindings)]
-		use crate::offers::offer::OfferWithDerivedMetadataBuilder as OfferBuilder;
 		let invoice_request =
 			OfferBuilder::deriving_signing_pubkey(node_id, &expanded_key, nonce, &secp_ctx)
 				.amount_msats(1000)
@@ -3014,18 +2840,12 @@ mod tests {
 			.unwrap()
 			.build_and_sign()
 			.unwrap();
-		#[cfg(not(c_bindings))]
 		let invoice_builder =
 			invoice_request.respond_with_no_std(payment_paths(), payment_hash(), now()).unwrap();
-		#[cfg(c_bindings)]
-		let mut invoice_builder =
-			invoice_request.respond_with_no_std(payment_paths(), payment_hash(), now()).unwrap();
-		let invoice_builder = invoice_builder
+		let mut invoice_builder = invoice_builder
 			.fallback_v0_p2wsh(&script.wscript_hash())
 			.fallback_v0_p2wpkh(&pubkey.wpubkey_hash().unwrap())
 			.fallback_v1_p2tr_tweaked(&tweaked_pubkey);
-		#[cfg(not(c_bindings))]
-		let mut invoice_builder = invoice_builder;
 
 		// Only standard addresses will be included.
 		let fallbacks = invoice_builder.invoice.fields_mut().fallbacks.as_mut().unwrap();

@@ -197,7 +197,6 @@ impl Display for SignedRawBolt11Invoice {
 	}
 }
 
-/// This is not exported to bindings users
 impl Display for RawHrp {
 	fn fmt(&self, f: &mut Formatter) -> fmt::Result {
 		let amount = match self.raw_amount {

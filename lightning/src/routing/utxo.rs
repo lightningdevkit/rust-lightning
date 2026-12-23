@@ -65,20 +65,21 @@ pub trait UtxoLookup {
 	/// Returns an error if `chain_hash` is for a different chain or if such a transaction output is
 	/// unknown.
 	///
-	/// An `async_completion_notifier` is provided which should be [`Notifier::notify`]ed upon
-	/// resolution of the [`UtxoFuture`] in case this method returns [`UtxoResult::Async`].
+	/// An `async_completion_notifier` is provided which should be
+	/// [`UtxoCompletionNotifier::notify`]ed via [`UtxoFuture::resolve`] in case this method returns
+	/// [`UtxoResult::Async`].
 	///
 	/// [`short_channel_id`]: https://github.com/lightning/bolts/blob/master/07-routing-gossip.md#definition-of-short_channel_id
 	fn get_utxo(
 		&self, chain_hash: &ChainHash, short_channel_id: u64,
-		async_completion_notifier: Arc<Notifier>,
+		async_completion_notifier: UtxoCompletionNotifier,
 	) -> UtxoResult;
 }
 
 impl<T: UtxoLookup + ?Sized, U: Deref<Target = T>> UtxoLookup for U {
 	fn get_utxo(
 		&self, chain_hash: &ChainHash, short_channel_id: u64,
-		async_completion_notifier: Arc<Notifier>,
+		async_completion_notifier: UtxoCompletionNotifier,
 	) -> UtxoResult {
 		self.deref().get_utxo(chain_hash, short_channel_id, async_completion_notifier)
 	}
@@ -140,6 +141,25 @@ struct UtxoFutureState {
 	complete: Option<Result<TxOut, UtxoLookupError>>,
 }
 
+/// A handle which should be notified when a [`UtxoFuture`] returned from
+/// [`UtxoLookup::get_utxo`] is resolved.
+///
+/// This is notified for you when you call [`UtxoFuture::resolve`].
+#[derive(Clone)]
+pub struct UtxoCompletionNotifier(pub(crate) Arc<Notifier>);
+
+impl UtxoCompletionNotifier {
+	/// Builds a new completion notifier.
+	pub fn new() -> Self {
+		Self(Arc::new(Notifier::new()))
+	}
+
+	/// Notifies any waiters that the pending [`UtxoFuture`] has been resolved.
+	pub fn notify(&self) {
+		self.0.notify()
+	}
+}
+
 /// Represents a future resolution of a [`UtxoLookup::get_utxo`] query resolving async.
 ///
 /// See [`UtxoResult::Async`] and [`UtxoFuture::resolve`] for more info.
@@ -152,15 +172,19 @@ pub struct UtxoFuture {
 /// once we have a concrete resolution of a request.
 pub(crate) struct UtxoResolver(Result<TxOut, UtxoLookupError>);
 impl UtxoLookup for UtxoResolver {
-	fn get_utxo(&self, _hash: &ChainHash, _scid: u64, _notifier: Arc<Notifier>) -> UtxoResult {
+	fn get_utxo(
+		&self, _hash: &ChainHash, _scid: u64, _notifier: UtxoCompletionNotifier,
+	) -> UtxoResult {
 		UtxoResult::Sync(self.0.clone())
 	}
 }
 
 impl UtxoFuture {
 	/// Builds a new future for later resolution.
-	pub fn new(notifier: Arc<Notifier>) -> Self {
-		Self { state: Arc::new(Mutex::new(UtxoFutureState { notifier, complete: None })) }
+	pub fn new(notifier: UtxoCompletionNotifier) -> Self {
+		Self {
+			state: Arc::new(Mutex::new(UtxoFutureState { notifier: notifier.0, complete: None })),
+		}
 	}
 
 	/// Resolves this future with the given result.
@@ -366,7 +390,7 @@ impl PendingChecks {
 		let mut pending_checks = self.internal.lock().unwrap();
 		if !pending_checks.channels.contains_key(&msg.short_channel_id) {
 			drop(pending_checks);
-			let notifier = Arc::clone(&self.completion_notifier);
+			let notifier = UtxoCompletionNotifier(Arc::clone(&self.completion_notifier));
 			let lookup_res = utxo_lookup.get_utxo(&msg.chain_hash, msg.short_channel_id, notifier);
 			let future = match lookup_res {
 				UtxoResult::Sync(res) => return handle_result(res),
@@ -684,7 +708,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		future
 			.resolve(Ok(TxOut { value: Amount::from_sat(1_000_000), script_pubkey: good_script }));
 		assert!(notifier.notify_pending());
@@ -714,7 +738,7 @@ mod tests {
 		let node_id_1 = valid_announcement.contents.node_id_1;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -755,7 +779,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -782,7 +806,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -819,7 +843,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -896,7 +920,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -954,7 +978,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
@@ -1002,7 +1026,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier_a = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier_a));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier_a)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -1016,7 +1040,7 @@ mod tests {
 
 		// If we make a second request with the same message, the call count doesn't increase...
 		let notifier_b = Arc::new(Notifier::new());
-		let future_b = UtxoFuture::new(Arc::clone(&notifier_b));
+		let future_b = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier_b)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future_b.clone());
 		assert_eq!(
 			network_graph
@@ -1074,7 +1098,7 @@ mod tests {
 		let mismatched_announcement = get_mismatched_announcement(scid);
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		assert_eq!(
@@ -1129,7 +1153,7 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
@@ -1184,12 +1208,12 @@ mod tests {
 		);
 
 		let notifier = Arc::new(Notifier::new());
-		let future_1 = UtxoFuture::new(Arc::clone(&notifier));
+		let future_1 = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future_1.clone());
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
 			.unwrap_err();
-		let future_2 = UtxoFuture::new(Arc::clone(&notifier));
+		let future_2 = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future_2.clone());
 		network_graph
 			.update_channel_from_announcement(&second_announcement, &Some(&chain_source))
@@ -1250,7 +1274,7 @@ mod tests {
 		let node_a_id = node_a_announce.contents.node_id;
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
@@ -1303,7 +1327,8 @@ mod tests {
 		let scid = valid_announcement.contents.short_channel_id;
 
 		let notifier = Arc::new(Notifier::new());
-		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(UtxoFuture::new(notifier));
+		*chain_source.utxo_ret.lock().unwrap() =
+			UtxoResult::Async(UtxoFuture::new(UtxoCompletionNotifier(notifier)));
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
 			.unwrap_err();
@@ -1342,7 +1367,7 @@ mod tests {
 
 		let mut futures = Vec::new();
 		for i in 0..=PendingChecks::MAX_PENDING_LOOKUPS {
-			let future = UtxoFuture::new(Arc::clone(&notifier));
+			let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 			*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 			futures.push(future);
 			let valid_announcement = get_signed_channel_announcement(
@@ -1379,7 +1404,7 @@ mod tests {
 		let (chain_source, network_graph) = get_network();
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 
 		let node_2_privkey = &SecretKey::from_slice(&[41; 32]).unwrap();
@@ -1413,7 +1438,7 @@ mod tests {
 		let (valid_announcement, chain_source, network_graph, ..) = get_test_objects();
 
 		let notifier = Arc::new(Notifier::new());
-		let future = UtxoFuture::new(Arc::clone(&notifier));
+		let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 		*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 		network_graph
 			.update_channel_from_announcement(&valid_announcement, &Some(&chain_source))
@@ -1454,7 +1479,7 @@ mod tests {
 
 		let mut futures = Vec::new();
 		for i in 0..=PendingChecks::MAX_PENDING_LOOKUPS {
-			let future = UtxoFuture::new(Arc::clone(&notifier));
+			let future = UtxoFuture::new(UtxoCompletionNotifier(Arc::clone(&notifier)));
 			*chain_source.utxo_ret.lock().unwrap() = UtxoResult::Async(future.clone());
 			futures.push(future);
 			let valid_announcement = get_signed_channel_announcement(

@@ -96,7 +96,6 @@ macro_rules! invoice_builder_methods_test_common { (
 	$self: ident, $self_type: ty, $invoice_fields: expr, $return_type: ty, $return_value: expr
 	$(, $self_mut: tt)?
 ) => {
-	#[allow(dead_code)] // TODO: mode to `#[cfg_attr(c_bindings, allow(dead_code))]` once we remove the `async_payments` cfg flag
 	pub(crate) fn features_unchecked(
 		$($self_mut)* $self: $self_type, features: Bolt12InvoiceFeatures
 	) -> $return_type {
@@ -104,7 +103,6 @@ macro_rules! invoice_builder_methods_test_common { (
 		$return_value
 	}
 
-	#[cfg_attr(c_bindings, allow(dead_code))]
 	pub(super) fn experimental_baz($($self_mut)* $self: $self_type, experimental_baz: u64) -> $return_type {
 		$invoice_fields.experimental_baz = Some(experimental_baz);
 		$return_value

@@ -22,9 +22,8 @@ use bitcoin::TxOut;
 use lightning::ln::chan_utils::make_funding_redeemscript;
 use lightning::ln::msgs::{self, BaseMessageHandler, MessageSendEvent, RoutingMessageHandler};
 use lightning::routing::gossip::{NetworkGraph, NetworkUpdate, NodeId, P2PGossipSync};
-use lightning::routing::utxo::{UtxoLookup, UtxoLookupError, UtxoResult};
+use lightning::routing::utxo::{UtxoCompletionNotifier, UtxoLookup, UtxoLookupError, UtxoResult};
 use lightning::util::ser::LengthReadable;
-use lightning::util::wakers::Notifier;
 
 use crate::utils::test_logger;
 
@@ -48,7 +47,7 @@ impl FuzzUtxoLookup {
 impl UtxoLookup for FuzzUtxoLookup {
 	fn get_utxo(
 		&self, _chain_hash: &ChainHash, short_channel_id: u64,
-		_async_completion_notifier: Arc<Notifier>,
+		_async_completion_notifier: UtxoCompletionNotifier,
 	) -> UtxoResult {
 		let utxos = self.utxos.lock().unwrap();
 		match utxos.get(&short_channel_id) {

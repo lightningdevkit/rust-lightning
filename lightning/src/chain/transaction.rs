@@ -57,9 +57,6 @@ pub struct OutPoint {
 
 impl OutPoint {
 	/// Converts this OutPoint into the OutPoint field as used by rust-bitcoin
-	///
-	/// This is not exported to bindings users as the same type is used universally in the C bindings
-	/// for all outpoints
 	pub fn into_bitcoin_outpoint(self) -> BitcoinOutPoint {
 		BitcoinOutPoint { txid: self.txid, vout: self.index as u32 }
 	}
