@@ -14201,13 +14201,10 @@ This indicates a bug inside LDK. Please report this error at https://github.com/
 			hash_map::Entry::Occupied(mut chan_entry) => {
 				if let Some(chan) = chan_entry.get_mut().as_funded_mut() {
 					if chan.context.get_counterparty_node_id() != *counterparty_node_id {
-						if chan.context.should_announce() {
-							// If the announcement is about a channel of ours which is public, some
-							// other peer may simply be forwarding all its gossip to us. Don't provide
-							// a scary-looking error message and return Ok instead.
-							return Ok(NotifyOption::SkipPersistNoEvents);
-						}
-						return Err(MsgHandleErrInternal::send_err_msg_no_close("Got a channel_update for a channel from the wrong node - it shouldn't know about our private channels!".to_owned(), chan_id));
+						// Some other peer may simply be forwarding all its gossip to us. Don't provide
+						// a scary-looking error message or reveal whether we have a private channel for
+						// this SCID.
+						return Ok(NotifyOption::SkipPersistNoEvents);
 					}
 					let were_node_one = self.get_our_node_id().serialize()[..] < chan.context.get_counterparty_node_id().serialize()[..];
 					let msg_from_node_one = msg.contents.channel_flags & 1 == 0;

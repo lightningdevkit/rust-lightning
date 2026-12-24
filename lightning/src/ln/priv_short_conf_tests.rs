@@ -1678,6 +1678,36 @@ fn test_channel_update_dont_forward_flag() {
 }
 
 #[test]
+fn test_private_channel_update_from_wrong_node_is_ignored() {
+	let chanmon_cfgs = create_chanmon_cfgs(3);
+	let node_cfgs = create_node_cfgs(3, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(3, &node_cfgs, &[None, None, None]);
+	let nodes = create_network(3, &node_cfgs, &node_chanmgrs);
+	let node_b_id = nodes[1].node.get_our_node_id();
+	let node_c_id = nodes[2].node.get_our_node_id();
+
+	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 500_000_000);
+	let private_channel = nodes[0].node.list_channels().into_iter().next().unwrap();
+	let mut new_config = private_channel.config.unwrap();
+	new_config.forwarding_fee_base_msat += 10;
+	nodes[0]
+		.node
+		.update_channel_config(&node_b_id, &[private_channel.channel_id], &new_config)
+		.unwrap();
+	let private_channel_update =
+		get_event_msg!(nodes[0], MessageSendEvent::SendChannelUpdate, node_b_id);
+
+	// An unrelated peer must not be able to distinguish a known private channel SCID from an
+	// unknown one by the response it receives.
+	let mut unknown_channel_update = private_channel_update.clone();
+	unknown_channel_update.contents.short_channel_id = 0;
+	nodes[0].node.handle_channel_update(node_c_id, &unknown_channel_update);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+	nodes[0].node.handle_channel_update(node_c_id, &private_channel_update);
+	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
+}
+
+#[test]
 fn test_unknown_channel_update_with_dont_forward_logs_debug() {
 	use bitcoin::constants::ChainHash;
 	use bitcoin::secp256k1::ecdsa::Signature;
