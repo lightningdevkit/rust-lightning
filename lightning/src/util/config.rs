@@ -637,7 +637,9 @@ pub struct ChannelConfig {
 	/// splice which we contribute inputs or outputs to.
 	///
 	/// Note that setting this to zero means the splice can be considered locked in before its
-	/// funding transaction confirms, so RBFing splices will not be possible.
+	/// funding transaction confirms, so RBFing splices will not be possible. It also currently
+	/// requires trusting the counterparty not to broadcast an old state if they accept the splice
+	/// 0conf.
 	///
 	/// Default value: `6`
 	pub outbound_splice_min_depth: u32,
