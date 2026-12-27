@@ -3814,16 +3814,8 @@ mod tests {
 			Arc::new(Persister::new(data_dir).with_graph_persistence_notifier(sender));
 		let kv_store = KVStoreSyncWrapper(kv_store_sync);
 
-		// Yes, you can unsafe { turn off the borrow checker }
-		let lm_async: &'static LiquidityManager<_, _, _, _, _, _> = unsafe {
-			&*(nodes[0].liquidity_manager.get_lm_async()
-				as *const LiquidityManager<_, _, _, _, _, _>)
-				as &'static LiquidityManager<_, _, _, _, _, _>
-		};
-		let sweeper_async: &'static OutputSweeper<_, _, _, _, _, _, _> = unsafe {
-			&*(nodes[0].sweeper.sweeper_async() as *const OutputSweeper<_, _, _, _, _, _, _>)
-				as &'static OutputSweeper<_, _, _, _, _, _, _>
-		};
+		let lm_async = nodes[0].liquidity_manager.get_lm_async();
+		let sweeper_async = nodes[0].sweeper.sweeper_async();
 
 		let (exit_sender, exit_receiver) = tokio::sync::watch::channel(());
 		let bp_future = super::process_events_async(
@@ -3851,8 +3843,7 @@ mod tests {
 			|| Some(Duration::from_secs(1696300000)),
 		);
 
-		let t1 = tokio::spawn(bp_future);
-		let t2 = tokio::spawn(async move {
+		let (bp_result, _) = tokio::join!(bp_future, async {
 			do_test_not_pruning_network_graph_until_graph_sync_completion!(
 				nodes,
 				{
@@ -3870,9 +3861,7 @@ mod tests {
 			);
 			exit_sender.send(()).unwrap();
 		});
-		let (r1, r2) = tokio::join!(t1, t2);
-		r1.unwrap().unwrap();
-		r2.unwrap()
+		bp_result.unwrap()
 	}
 
 	#[test]
@@ -4077,16 +4066,8 @@ mod tests {
 
 		let (exit_sender, exit_receiver) = tokio::sync::watch::channel(());
 
-		// Yes, you can unsafe { turn off the borrow checker }
-		let lm_async: &'static LiquidityManager<_, _, _, _, _, _> = unsafe {
-			&*(nodes[0].liquidity_manager.get_lm_async()
-				as *const LiquidityManager<_, _, _, _, _, _>)
-				as &'static LiquidityManager<_, _, _, _, _, _>
-		};
-		let sweeper_async: &'static OutputSweeper<_, _, _, _, _, _, _> = unsafe {
-			&*(nodes[0].sweeper.sweeper_async() as *const OutputSweeper<_, _, _, _, _, _, _>)
-				as &'static OutputSweeper<_, _, _, _, _, _, _>
-		};
+		let lm_async = nodes[0].liquidity_manager.get_lm_async();
+		let sweeper_async = nodes[0].sweeper.sweeper_async();
 
 		let bp_future = super::process_events_async(
 			kv_store,
@@ -4112,8 +4093,7 @@ mod tests {
 			false,
 			|| Some(Duration::ZERO),
 		);
-		let t1 = tokio::spawn(bp_future);
-		let t2 = tokio::spawn(async move {
+		let (bp_result, _) = tokio::join!(bp_future, async {
 			do_test_payment_path_scoring!(nodes, receiver.recv().await);
 			exit_sender.send(()).unwrap();
 
@@ -4125,9 +4105,7 @@ mod tests {
 			);
 		});
 
-		let (r1, r2) = tokio::join!(t1, t2);
-		r1.unwrap().unwrap();
-		r2.unwrap()
+		bp_result.unwrap()
 	}
 
 	#[tokio::test]
