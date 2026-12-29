@@ -53,7 +53,7 @@ where
 /// use bitcoin::network::Network;
 ///
 /// use lightning::chain;
-/// use lightning::chain::{BlockLocator, Watch};
+/// use lightning::chain::BlockLocator;
 /// use lightning::chain::chainmonitor;
 /// use lightning::chain::chainmonitor::ChainMonitor;
 /// use lightning::chain::channelmonitor::ChannelMonitor;
@@ -132,9 +132,9 @@ where
 /// 	let (chain_cache, chain_tip) = init::synchronize_listeners(
 /// 		block_source, Network::Bitcoin, listeners).await.unwrap();
 ///
-/// 	// Allow the chain monitor to watch any channels.
+/// 	// Load the existing channel monitors into the chain monitor.
 /// 	let monitor = monitor_listener.0;
-/// 	chain_monitor.watch_channel(monitor.channel_id(), monitor);
+/// 	chain_monitor.load_existing_monitor(monitor.channel_id(), monitor);
 ///
 /// 	// Create an SPV client to notify the chain monitor and channel manager of block events.
 /// 	let chain_poller = poll::ChainPoller::new(block_source, Network::Bitcoin);
