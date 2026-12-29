@@ -560,7 +560,6 @@ where
 			Some(inner_state_lock) => {
 				let mut peer_state_lock = inner_state_lock.lock().unwrap();
 				peer_state_lock.remove_request(&request_id).map_err(|e| {
-					debug_assert!(false, "Failed to send response due to: {}", e);
 					let err = format!("Failed to send response due to: {}", e);
 					APIError::APIMisuseError { err }
 				})?;
