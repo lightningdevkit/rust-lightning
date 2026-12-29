@@ -121,7 +121,7 @@ fn test_monitor_and_persister_update_fail() {
 			&node_cfgs[0].keys_manager,
 		);
 		assert_eq!(
-			chain_mon.watch_channel(chan.2, new_monitor),
+			chain_mon.load_existing_monitor(chan.2, new_monitor),
 			Ok(ChannelMonitorUpdateStatus::Completed)
 		);
 		chain_mon

@@ -45,7 +45,7 @@ use lightning::chain::chaininterface::{
 };
 use lightning::chain::channelmonitor::{ChannelMonitor, ANTI_REORG_DELAY};
 use lightning::chain::{
-	chainmonitor, channelmonitor, BlockLocator, ChannelMonitorUpdateStatus, Confirm, Watch,
+	chainmonitor, channelmonitor, BlockLocator, ChannelMonitorUpdateStatus, Confirm,
 };
 use lightning::events::{self, EventsProvider};
 use lightning::ln::channel::{
@@ -1598,21 +1598,16 @@ impl<'a> HarnessNode<'a> {
 
 		let manager = <(BlockLocator, ChanMan)>::read(&mut &self.serialized_manager[..], read_args)
 			.expect("Failed to read manager");
-		let expected_status = if self.deferred {
-			ChannelMonitorUpdateStatus::InProgress
-		} else {
-			self.persistence_style
-		};
 		for (channel_id, mon) in monitors.drain() {
-			assert_eq!(chain_monitor.watch_channel(channel_id, mon), Ok(expected_status));
+			assert_eq!(
+				chain_monitor.load_existing_monitor(channel_id, mon),
+				Ok(ChannelMonitorUpdateStatus::Completed)
+			);
 		}
 		self.node = manager.1;
 		self.monitor = chain_monitor;
 		self.persister = persister;
 		self.logger = logger;
-		// In deferred mode, the startup watch_channel registrations above queue monitor operations
-		// even if the reloaded ChannelManager does not need persistence. Always checkpoint here so
-		// those registrations can be flushed against the manager snapshot they belong to.
 		self.force_checkpoint_manager_persistence();
 		loaded_manager_generation
 	}

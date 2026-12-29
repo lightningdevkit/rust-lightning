@@ -7659,7 +7659,7 @@ pub fn test_update_err_monitor_lockdown() {
 			&node_cfgs[0].keys_manager,
 		);
 		assert_eq!(
-			watchtower.watch_channel(chan_1.2, new_monitor),
+			watchtower.load_existing_monitor(chan_1.2, new_monitor),
 			Ok(ChannelMonitorUpdateStatus::Completed)
 		);
 		watchtower
@@ -7767,7 +7767,7 @@ pub fn test_concurrent_monitor_claim() {
 			&node_cfgs[0].keys_manager,
 		);
 		assert_eq!(
-			watchtower.watch_channel(chan_1.2, new_monitor),
+			watchtower.load_existing_monitor(chan_1.2, new_monitor),
 			Ok(ChannelMonitorUpdateStatus::Completed)
 		);
 		watchtower
@@ -7817,7 +7817,7 @@ pub fn test_concurrent_monitor_claim() {
 			&node_cfgs[0].keys_manager,
 		);
 		assert_eq!(
-			watchtower.watch_channel(chan_1.2, new_monitor),
+			watchtower.load_existing_monitor(chan_1.2, new_monitor),
 			Ok(ChannelMonitorUpdateStatus::Completed)
 		);
 		watchtower
