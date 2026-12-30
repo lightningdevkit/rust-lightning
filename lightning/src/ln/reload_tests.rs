@@ -11,7 +11,7 @@
 
 //! Functional tests which test for correct behavior across node restarts.
 
-use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Watch};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus};
 use crate::chain::chaininterface::LowerBoundedFeeEstimator;
 use crate::chain::channelmonitor::{ChannelMonitor, ChannelMonitorUpdateStep, ANTI_REORG_DELAY, ARCHIVAL_DELAY_BLOCKS};
 use crate::routing::router::{PaymentParameters, RouteParameters};
@@ -615,7 +615,7 @@ fn test_manager_serialize_deserialize_inconsistent_monitor() {
 	assert!(nodes_0_read.is_empty());
 
 	for monitor in node_0_monitors.drain(..) {
-		assert_eq!(nodes[0].chain_monitor.watch_channel(monitor.channel_id(), monitor),
+		assert_eq!(nodes[0].chain_monitor.load_existing_monitor(monitor.channel_id(), monitor),
 			Ok(ChannelMonitorUpdateStatus::Completed));
 	check_added_monitors(&nodes[0], 1);
 	}

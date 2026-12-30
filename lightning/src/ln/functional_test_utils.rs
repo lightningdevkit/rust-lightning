@@ -15,7 +15,7 @@ use crate::blinded_path::payment::{
 };
 use crate::chain::channelmonitor::{ChannelMonitor, MonitorEvent, HTLC_FAIL_BACK_BUFFER};
 use crate::chain::transaction::OutPoint;
-use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen};
 use crate::events::bump_transaction::sync::BumpTransactionEventHandlerSync;
 use crate::events::bump_transaction::BumpTransactionEvent;
 use crate::events::{
@@ -986,7 +986,7 @@ impl<'a, 'b, 'c> Drop for Node<'a, 'b, 'c> {
 			);
 			for deserialized_monitor in deserialized_monitors.drain(..) {
 				let channel_id = deserialized_monitor.channel_id();
-				if chain_monitor.watch_channel(channel_id, deserialized_monitor)
+				if chain_monitor.load_existing_monitor(channel_id, deserialized_monitor)
 					!= Ok(ChannelMonitorUpdateStatus::Completed)
 				{
 					panic!();

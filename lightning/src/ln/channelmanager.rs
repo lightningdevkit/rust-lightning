@@ -2368,34 +2368,45 @@ impl<
 /// ```
 /// use bitcoin::network::Network;
 /// use lightning::chain::BlockLocator;
-/// # use lightning::chain::channelmonitor::ChannelMonitor;
 /// use lightning::ln::channelmanager::{ChainParameters, ChannelManager, ChannelManagerReadArgs};
-/// # use lightning::routing::gossip::NetworkGraph;
 /// use lightning::util::config::UserConfig;
 /// use lightning::util::ser::ReadableArgs;
+/// # use lightning::chain;
+/// # use lightning::chain::chainmonitor;
+/// # use lightning::chain::chainmonitor::ChainMonitor;
+/// # use lightning::chain::channelmonitor::ChannelMonitor;
+/// # use lightning::chain::chaininterface::{BroadcasterInterface, FeeEstimator};
+/// # use lightning::onion_message::messenger::MessageRouter;
+/// # use lightning::routing::router::Router;
+/// # use lightning::sign::{EntropySource, NodeSigner, SignerProvider};
+/// # use lightning::util::logger::Logger;
 ///
-/// # fn read_channel_monitors<'a, L: lightning::util::logger::Logger>() -> Vec<ChannelMonitor<lightning::sign::InMemorySigner<&'a L>>> { vec![] }
+/// # fn read_channel_monitors<SP: SignerProvider>() -> Vec<ChannelMonitor<SP::EcdsaSigner>> { vec![] }
 /// # fn example<
-/// #     'a,
-/// #     L: lightning::util::logger::Logger,
-/// #     ES: lightning::sign::EntropySource,
-/// #     S: for <'b> lightning::routing::scoring::LockableScore<'b, ScoreLookUp = SL>,
-/// #     SL: lightning::routing::scoring::ScoreLookUp<ScoreParams = SP>,
-/// #     SP: Sized,
-/// #     R: lightning::io::Read,
+/// #     ES: EntropySource,
+/// #     NS: NodeSigner,
+/// #     SP: SignerProvider,
+/// #     T: BroadcasterInterface,
+/// #     F: FeeEstimator,
+/// #     R: Router,
+/// #     MR: MessageRouter,
+/// #     L: Logger,
+/// #     C: chain::Filter,
+/// #     P: chainmonitor::Persist<SP::EcdsaSigner>,
+/// #     Reader: lightning::io::Read,
 /// # >(
-/// #     fee_estimator: &dyn lightning::chain::chaininterface::FeeEstimator,
-/// #     chain_monitor: &dyn lightning::chain::Watch<lightning::sign::InMemorySigner<&'a L>>,
-/// #     tx_broadcaster: &dyn lightning::chain::chaininterface::BroadcasterInterface,
-/// #     router: &lightning::routing::router::DefaultRouter<&NetworkGraph<&'a L>, &'a L, &ES, &S, SP, SL>,
-/// #     message_router: &lightning::onion_message::messenger::DefaultMessageRouter<&NetworkGraph<&'a L>, &'a L, &ES>,
+/// #     fee_estimator: &F,
+/// #     chain_monitor: &ChainMonitor<SP::EcdsaSigner, &C, &T, &F, &L, &P, &ES>,
+/// #     tx_broadcaster: &T,
+/// #     router: &R,
+/// #     message_router: &MR,
 /// #     logger: &L,
 /// #     entropy_source: &ES,
-/// #     node_signer: &dyn lightning::sign::NodeSigner,
-/// #     signer_provider: &lightning::sign::DynSignerProvider<&'a L>,
+/// #     node_signer: &NS,
+/// #     signer_provider: &SP,
 /// #     best_block: lightning::chain::BlockLocator,
 /// #     current_timestamp: u32,
-/// #     mut reader: R,
+/// #     mut reader: Reader,
 /// # ) -> Result<(), lightning::ln::msgs::DecodeError> {
 /// // Fresh start with no channels
 /// let params = ChainParameters {
@@ -2409,7 +2420,7 @@ impl<
 /// );
 ///
 /// // Restart from deserialized data
-/// let mut channel_monitors = read_channel_monitors();
+/// let mut channel_monitors = read_channel_monitors::<SP>();
 /// let args = ChannelManagerReadArgs::new(
 ///     entropy_source, node_signer, signer_provider, fee_estimator, chain_monitor, tx_broadcaster,
 ///     router, message_router, logger, config, channel_monitors.iter().collect(),
@@ -2420,9 +2431,9 @@ impl<
 /// // Update the ChannelManager and ChannelMonitors with the latest chain data
 /// // ...
 ///
-/// // Move the monitors to the ChannelManager's chain::Watch parameter
+/// // Load the monitors into the ChannelManager's ChainMonitor
 /// for monitor in channel_monitors {
-///     chain_monitor.watch_channel(monitor.channel_id(), monitor);
+///     chain_monitor.load_existing_monitor(monitor.channel_id(), monitor);
 /// }
 /// # Ok(())
 /// # }
@@ -20168,14 +20179,10 @@ impl<'a, ES: EntropySource, SP: SignerProvider, L: Logger>
 ///    you to avoid having to replay the same blocks if you shut down quickly after startup. It is
 ///    otherwise not required.
 ///
-///    Note that if you're using a [`ChainMonitor`] for your [`chain::Watch`] implementation, you
-///    will likely accomplish this as a side-effect of calling [`chain::Watch::watch_channel`] in
-///    the next step.
-///
-///    If you wish to avoid this for performance reasons, use
-///    [`ChainMonitor::load_existing_monitor`].
+///    If you are using [`ChainMonitor`], calling [`ChainMonitor::load_existing_monitor`] in the
+///    next step will not re-persist monitors which were last serialized by LDK 0.1 or later.
 /// 7) Move the [`ChannelMonitor`]s into your local [`chain::Watch`]. If you're using a
-///    [`ChainMonitor`], this is done by calling [`chain::Watch::watch_channel`].
+///    [`ChainMonitor`], this is done by calling [`ChainMonitor::load_existing_monitor`].
 ///
 /// Note that the ordering of #4-7 is not of importance, however all four must occur before you
 /// call any other methods on the newly-deserialized [`ChannelManager`].
