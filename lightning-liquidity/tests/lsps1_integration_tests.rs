@@ -6,6 +6,7 @@ use common::create_service_and_client_nodes_with_kv_stores;
 use common::{get_lsps_message, LSPSNodes};
 
 use lightning::ln::peer_handler::CustomMessageHandler;
+use lightning::util::errors::APIError;
 use lightning_liquidity::events::LiquidityEvent;
 use lightning_liquidity::lsps0::ser::LSPSDateTime;
 use lightning_liquidity::lsps1::client::LSPS1ClientConfig;
@@ -606,6 +607,63 @@ fn lsps1_invalid_token_error() {
 	} else {
 		panic!("Unexpected event: expected OrderRequestFailed");
 	}
+}
+
+#[test]
+fn lsps1_onchain_payments_required_after_disconnect() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+
+	let supported_options = LSPS1Options {
+		min_required_channel_confirmations: 0,
+		min_funding_confirms_within_blocks: 6,
+		supports_zero_channel_reserve: true,
+		max_channel_expiry_blocks: 144,
+		min_initial_client_balance_sat: 10_000_000,
+		max_initial_client_balance_sat: 100_000_000,
+		min_initial_lsp_balance_sat: 100_000,
+		max_initial_lsp_balance_sat: 100_000_000,
+		min_channel_balance_sat: 100_000,
+		max_channel_balance_sat: 100_000_000,
+	};
+
+	let LSPSNodes { service_node, client_node } = setup_test_lsps1_nodes(nodes, supported_options);
+	let service_node_id = service_node.inner.node.get_our_node_id();
+	let client_node_id = client_node.inner.node.get_our_node_id();
+	let client_handler = client_node.liquidity_manager.lsps1_client_handler().unwrap();
+	let service_handler = service_node.liquidity_manager.lsps1_service_handler().unwrap();
+
+	let order_params = LSPS1OrderParams {
+		lsp_balance_sat: 100_000,
+		client_balance_sat: 10_000_000,
+		required_channel_confirmations: 0,
+		funding_confirms_within_blocks: 6,
+		channel_expiry_blocks: 144,
+		token: None,
+		announce_channel: true,
+	};
+	let create_order_id = client_handler.create_order(&service_node_id, order_params, None);
+	let create_order = get_lsps_message!(client_node, service_node_id);
+	service_node.liquidity_manager.handle_custom_message(create_order, client_node_id).unwrap();
+
+	let request_id = match service_node.liquidity_manager.next_event().unwrap() {
+		LiquidityEvent::LSPS1Service(LSPS1ServiceEvent::RequestForPaymentDetails {
+			request_id,
+			counterparty_node_id,
+			..
+		}) => {
+			assert_eq!(request_id, create_order_id);
+			assert_eq!(counterparty_node_id, client_node_id);
+			request_id
+		},
+		_ => panic!("Unexpected event: expected RequestForPaymentDetails"),
+	};
+
+	service_node.liquidity_manager.peer_disconnected(client_node_id);
+	let result = service_handler.onchain_payments_required(client_node_id, request_id);
+	assert!(matches!(result, Err(APIError::APIMisuseError { .. })));
 }
 
 #[test]
