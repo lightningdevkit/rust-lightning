@@ -2780,8 +2780,14 @@ impl FundingScope {
 	fn get_htlc_maximum_msat(&self, party_max_htlc_value_in_flight_msat: u64) -> Option<u64> {
 		self.counterparty_selected_channel_reserve_satoshis.map(|counterparty_reserve| {
 			let holder_reserve = self.holder_selected_channel_reserve_satoshis;
+			// Accepted splices can leave the channel value below the combined
+			// channel reserves, e.g. when a peer splices out while we remain
+			// below our reserve, so avoid underflowing here.
 			cmp::min(
-				(self.get_value_satoshis() - counterparty_reserve - holder_reserve) * 1000,
+				self.get_value_satoshis()
+					.saturating_sub(counterparty_reserve)
+					.saturating_sub(holder_reserve)
+					* 1000,
 				party_max_htlc_value_in_flight_msat,
 			)
 		})
